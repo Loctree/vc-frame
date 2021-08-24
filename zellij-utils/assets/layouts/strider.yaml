@@ -1,12 +1,22 @@
 ---
-direction: Horizontal
-parts:
-  - direction: Vertical
-    borderless: true
-    split_size:
-      Fixed: 1
-    run:
-      plugin: tab-bar
+template:
+  direction: Horizontal
+  parts:
+    - direction: Vertical
+      borderless: true
+      split_size:
+        Fixed: 1
+      run:
+        plugin: tab-bar
+    - direction: Vertical
+      body: true
+    - direction: Vertical
+      borderless: true
+      split_size:
+        Fixed: 2
+      run:
+        plugin: status-bar
+tabs:
   - direction: Vertical
     parts:
       - direction: Horizontal
@@ -15,9 +25,3 @@ parts:
         run:
           plugin: strider
       - direction: Horizontal
-  - direction: Vertical
-    borderless: true
-    split_size:
-      Fixed: 2
-    run:
-      plugin: status-bar
