@@ -1,6 +1,6 @@
 ---
 source: zellij-server/src/plugins/./unit/plugin_tests.rs
-assertion_line: 6131
+assertion_line: 6317
 expression: "format!(\"{:#?}\", switch_session_event)"
 ---
 Some(
@@ -16,6 +16,7 @@ Some(
                     "compact",
                 ),
             ),
+            cwd: None,
         },
         1,
     ),
