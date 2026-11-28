@@ -80,7 +80,9 @@ impl BuildInfo {
                 "  \"git_sha_short\": \"{}\",\n",
                 "  \"git_dirty\": {},\n",
                 "  \"build_time_utc\": \"{}\",\n",
-                "  \"profile\": \"{}\"\n",
+                "  \"profile\": \"{}\",\n",
+                "  \"background_cols_default\": {},\n",
+                "  \"background_rows_default\": {}\n",
                 "}}"
             ),
             self.version,
@@ -90,6 +92,8 @@ impl BuildInfo {
             self.git_dirty,
             self.build_time_utc,
             self.profile,
+            crate::envs::DEFAULT_BACKGROUND_COLS,
+            crate::envs::DEFAULT_BACKGROUND_ROWS,
         )
     }
 
@@ -147,6 +151,8 @@ mod tests {
             "\"git_dirty\"",
             "\"build_time_utc\"",
             "\"profile\"",
+            "\"background_cols_default\": 120",
+            "\"background_rows_default\": 40",
         ] {
             assert!(json.contains(key), "build-info JSON missing {key}: {json}");
         }
