@@ -2,7 +2,7 @@
 name = "vc-frame"
 autobins = false
 build = "src/build.rs"
-authors = ["Aram Drevekenin <aram@poor.dev>"]
+authors = ["Vetcoders <agents@vetcoders.io>", "Aram Drevekenin <aram@poor.dev>"]
 description = "VC Frame - vibecrafted terminal runtime"
 homepage = "https://github.com/vetcoders/vc-frame"
 include = ["src/**/*", "assets/layouts/*", "assets/config/*", "LICENSE.md", "README.md", "!**/*_test.*", "!**/tests/**/*"]
@@ -80,7 +80,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/zellij-org/zellij"
+repository = "https://github.com/vetcoders/vc-frame"
 version = "4.6.1"
 # NOTE: When updating this, modify `channel` in `rust-toolchain.toml` accordingly
 rust-version = "1.95"
