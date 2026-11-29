@@ -46,23 +46,24 @@ For the redesign promise, proof, and quick-start path, read [docs/VC_FRAME_OPERA
 
 ## Default operator surface
 
-Fresh starts with no theme configured use built-in grayscale styling for ordinary chrome: frames, tab bars, status ribbons, lists, tables, and default text accents. Named color themes are still shipped, but they are opt-in.
+Fresh starts with no theme configured use built-in grayscale styling for ordinary chrome (`galaxy-black` fallback ground): frames, tab ribbons, status ribbons, lists, tables, and default text accents. Named color themes are still shipped, but they are explicit opt-in themes.
 
-The default layout has two rails:
+The operator surface (`vibecrafted` layout) is organized around three fixed zones:
 
-- **Sessions left:** a 24-column `session-manager` rail (`rail true`) with ordinal switching.
-- **Runs top:** the existing `tab-bar` remains the run/tab surface.
+- **Sessions left (`session-manager` with `rail true`):** a 24-column persistent session rail with ordinal switching, `f · x · n` settlement counters, and live per-tab activity cells (`[!]` bell, `⚠` non-zero exit, `Ⅱ` held command, `⠿` live PTY output activity).
+- **Compact bar top (`compact-bar`):** brand chip, inverted mode chip, fisheye tab ribbons, Voice/Agents, Command Composer (`Cmd+E`), Panels drawer, Quick cmd (`Shift+Cmd+.`), and Typography/Theme controls.
+- **Status bar bottom (`status-bar`):** active-client-scoped `LIVE` run counter, host CPU/MEM/DISK vitals, health, and layout state.
 
-The Vibecrafted fleet contracts are still release-blocking: `list-sessions --no-formatting` keeps `[Created ...]` / `(current)` liveness output, and panes still receive `VC_FRAME_PANE_ID` / `VC_FRAME_SESSION_NAME`.
+The Vibecrafted fleet contracts are release-blocking: `list-sessions --no-formatting` keeps `[Created ...]` / `(current)` liveness output, and panes receive `VC_FRAME_PANE_ID` / `VC_FRAME_SESSION_NAME`.
 
 ## How do I install it?
 
 ### Standalone multi-platform release (`vc-frame`)
 
-Install prebuilt `vc-frame` from [GitHub Releases](https://github.com/vetcoders/vc-frame/releases) (Linux `x86_64`/`aarch64` musl, macOS `x86_64`/`aarch64`, Windows `x86_64` `.zip` and `.msi`) or with the canonical GPG-verified installer:
+Install prebuilt `vc-frame` from [GitHub Releases](https://github.com/Loctree/vc-frame/releases) (Linux `x86_64`/`aarch64` musl, macOS `x86_64`/`aarch64`, Windows `x86_64` `.zip` and `.msi`) or with the canonical GPG-verified installer (which pins the release signing key `8868139E8A9A2291D067135FB979B60C7079E4D4` by default):
 
 ```bash
-VCFRAME_GPG_FINGERPRINT=<pinned-fingerprint> \
+VCFRAME_GPG_FINGERPRINT=8868139E8A9A2291D067135FB979B60C7079E4D4 \
   sh -c "$(curl -fsSL https://github.com/vetcoders/vc-frame/releases/latest/download/install.sh)"
 vc-frame --version
 ```
@@ -145,91 +146,36 @@ They are exposed as first-class built-ins, so they also surface in layout
 discovery flows such as the session/layout management UIs instead of behaving
 like ad-hoc repo-only files.
 
-The shell-provider layouts resolve mission-control helpers from the standard
-home store first, then from a companion repo checkout at
-`~/Libraxis/vibecrafted` via `VIBECRAFTED_COMPANION_ROOT`, and finally from
-repo-local stores. `vc-dashboard` also acts as a branded control hub for the
-native vc-frame surfaces we lean on most: live monitoring, session atlas, layout
-forge, configuration control, plugin curation, workspace navigation, sharing,
-and the Vibecrafted shell guide.
+### Configuration & Peer Session Navigation
 
-### Installing repo-owned layouts into `~/.config/zellij/layouts/`
+In `vc-frame` 4.6.x, configuration and layouts resolve from `$VC_FRAME_CONFIG_DIR` (`~/.config/vibecrafted/vc-frame` by default before legacy paths). Every workspace runs as its own peer session with its own `compact-bar`, `session-rail`, and `status-bar`:
 
-The Vibecrafted framework ships its canonical layouts (`dashboard`, `marbles`,
-`operator`, `research`, `workflow`) as real `.kdl` files under
-`<vibecrafted-root>/config/zellij/layouts/`. To make them visible to stock
-`vc-frame --layout <name>` invocations, run:
+```bash
+vc-frame visit <SESSION> --tab 1       # switch the current frontend or attach a peer session
+vc-frame doctor                        # audit key-binding and config health (--json supported)
+vc-frame repair key-bindings           # back up and repair a stale clear-defaults config dump
+vc-frame action list-panes --json --all # inspect pane/tab topology and live output activity
+```
+
+### Installing repo-owned layouts
+
+When working with a standalone checkout of the Vibecrafted framework, you can sync its `.kdl` layouts into your local layout directory with:
 
 ```bash
 vc-frame setup --install-vibecrafted-layouts
-# or with explicit root:
+# or with an explicit framework root:
 vc-frame setup --install-vibecrafted-layouts --vibecrafted-root /path/to/vibecrafted
 ```
 
-The installer:
+The installer resolves the framework root (`--vibecrafted-root` → `$VIBECRAFTED_HOME` → `which vibecrafted`), enumerates `.kdl` layouts dynamically, removes stale symlinks, and applies `aliases.txt` idempotently.
 
-1. **Resolves the framework root dynamically.** Order: `--vibecrafted-root`
-   flag → `$VIBECRAFTED_HOME` env (with a `tools/vibecrafted-current` fallback
-   for the standard `$HOME/.vibecrafted` user-home convention) → `which
-   vibecrafted` canonicalized and walked up until a directory containing
-   `config/zellij/layouts/` is found. If none of these succeed, or if the
-   resolved path lacks a populated layouts directory, the installer exits
-   non-zero with a clear error — silent installs against a wrong path are
-   refused.
-2. **Enumerates layouts from the live filesystem listing** of
-   `<root>/config/zellij/layouts/*.kdl`. There is no hardcoded list in the
-   Rust source. Add a `foo.kdl` to the repo, re-run the installer, and
-   `~/.config/zellij/layouts/foo.kdl` appears without any code change.
-3. **Cleans up stale symlinks.** On every run, symlinks under
-   `~/.config/zellij/layouts/` whose target either no longer exists or points
-   into the vibecrafted tree are removed. Non-symlink files (your hand-written
-   layouts) and symlinks pointing at unrelated frameworks are left alone.
-4. **Applies a data-driven alias map.** If
-   `<root>/config/zellij/layouts/aliases.txt` exists, each line in the form
-   `old=new` installs a compatibility symlink at
-   `~/.config/zellij/layouts/<old>` pointing at the current
-   `<root>/config/zellij/layouts/<new>` layout file. Lines starting with `#`
-   and blank lines are ignored. Aliases whose `<new>` target no longer exists
-   are dropped (and any pre-existing broken symlink for `<old>` is removed)
-   rather than silently kept as broken links. Edit `aliases.txt`, re-run the
-   installer — no rebuild needed.
-5. **Prints a summary** listing every symlink created, re-pointed, already
-   correct, stale-removed, alias installed, alias dropped, and non-symlink
-   file preserved. Re-runs are idempotent — running the installer twice in a
-   row produces identical filesystem state and identical summary output.
-
-Example `aliases.txt` mapping the legacy names the Vibecrafted framework
-shipped before the canonical rename:
-
-```
-# Legacy compatibility map — keeps old layout names working after rename.
-vc-dashboard.kdl=dashboard.kdl
-vc-marbles.kdl=marbles.kdl
-vc-research.kdl=research.kdl
-vc-workflow.kdl=workflow.kdl
-implement-dual.kdl=workflow.kdl
-research-grid.kdl=research.kdl
-vibecraft.kdl=operator.kdl
-vibecrafted.kdl=operator.kdl
-```
-
-## About issues in this repository
-Issues in this repository, whether open or closed, do not necessarily indicate a problem or a bug in the software. They only indicate that the reporter wanted to communicate their experiences or thoughts to the maintainers. The vc-frame maintainers do their best to go over and reply to all issue reports, but unfortunately cannot promise these will always be dealt with or even read. Your understanding is appreciated.
-
-## Upstream roadmap
-Presented here is the inherited upstream Zellij roadmap, divided into three main sections.
-
-These are issues that are either being actively worked on or are planned for the near future.
-
-***If you'll click on the image, you'll be led to an SVG version of it on the website where you can directly click on every issue***
-
-[![roadmap](https://github.com/user-attachments/assets/bb55d213-4a68-4c84-ae72-7db5c9bf94fb)](https://zellij.dev/roadmap)
-
-## Origin of the upstream name
-[From Wikipedia, the free encyclopedia](https://en.wikipedia.org/wiki/Zellij)
-
-Zellij (Arabic: الزليج, romanized: zillīj; also spelled zillij or zellige) is a style of mosaic tilework made from individually hand-chiseled tile pieces. The pieces were typically of different colours and fitted together to form various patterns on the basis of tessellations, most notably elaborate Islamic geometric motifs such as radiating star patterns composed of various polygons. This form of Islamic art is one of the main characteristics of architecture in the western Islamic world. It is found in the architecture of Morocco, the architecture of Algeria, early Islamic sites in Tunisia, and in the historic monuments of al-Andalus (in the Iberian Peninsula).
+## Origin of the upstream core
+`vc-frame` builds on the open-source [Zellij](https://github.com/zellij-org/zellij) terminal multiplexer architecture (MIT License).
 
 ## License
 
 MIT
+
+---
+
+_𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI_
