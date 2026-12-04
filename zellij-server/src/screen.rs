@@ -894,10 +894,12 @@ pub enum ScreenInstruction {
         Option<NotificationEnd>, // completion signal
     ),
     UpdatePluginLoadingStage(u32, LoadingIndication), // u32 - plugin_id
-    /// A successful WASM reload replaces runtime state without replacing its
-    /// stable pane identity. Forget emitted chrome state so the next session
-    /// publication supplies this fresh runtime's initial values.
-    InvalidateChromePluginState(u32),
+    /// A freshly published WASM instance (initial load, per-client attach load,
+    /// or reload) starts idle while Screen may already have committed chrome
+    /// visibility before publication (and WasmBridge deliberately skips caching
+    /// refreshable chrome state for pending loads). Forget emitted chrome state
+    /// for the affected target(s) so the next session publication wakes it.
+    InvalidateChromePluginState(u32, Option<ClientId>),
     StartPluginLoadingIndication(u32, LoadingIndication), // u32 - plugin_id
     ProgressPluginLoadingOffset(u32),                     // u32 - plugin id
     RequestStateUpdateForPlugins,
@@ -7540,6 +7542,9 @@ impl Screen {
         // admission only after attachment succeeds, preserving initial frames
         // for clients that had never been retired.
         self.retired_chrome_clients.remove(&client_id);
+        // A newly attached (or reused) client must always receive fresh
+        // targeted chrome visibility rather than inheriting a prior cursor.
+        self.wake_status_bar_targets_for_client(client_id);
         // Replug and attach used to leave orphan utility frames from the
         // previous client. One pass per attach, idempotent if nothing leaked.
         self.unload_swept_utility_panes();
@@ -8116,8 +8121,26 @@ impl Screen {
     }
 
     fn invalidate_status_bar_state_for_plugin(&mut self, plugin_id: PluginId) {
-        self.last_emitted_status_bar_visibility
-            .retain(|(runtime_id, _), _| *runtime_id != plugin_id);
+        let _ = self.invalidate_status_bar_state_for_target(plugin_id, None);
+    }
+
+    fn invalidate_status_bar_state_for_target(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: Option<ClientId>,
+    ) -> bool {
+        match client_id {
+            Some(client_id) => self
+                .last_emitted_status_bar_visibility
+                .remove(&(plugin_id, client_id))
+                .is_some(),
+            None => {
+                let before = self.last_emitted_status_bar_visibility.len();
+                self.last_emitted_status_bar_visibility
+                    .retain(|(runtime_id, _), _| *runtime_id != plugin_id);
+                self.last_emitted_status_bar_visibility.len() != before
+            },
+        }
     }
 
     fn wake_status_bar_targets_for_client(&mut self, client_id: ClientId) {
@@ -16276,9 +16299,10 @@ pub(crate) fn screen_thread_main(params: ScreenThreadParams) -> Result<()> {
                 }
                 screen.render(None)?;
             },
-            ScreenInstruction::InvalidateChromePluginState(plugin_id) => {
-                screen.invalidate_status_bar_state_for_plugin(plugin_id);
-                screen.log_and_report_session_state()?;
+            ScreenInstruction::InvalidateChromePluginState(plugin_id, client_id) => {
+                if screen.invalidate_status_bar_state_for_target(plugin_id, client_id) {
+                    screen.log_and_report_session_state()?;
+                }
             },
             ScreenInstruction::StartPluginLoadingIndication(pid, loading_indication) => {
                 let all_tabs = screen.get_tabs_mut();

@@ -200,6 +200,51 @@ fn status_bar_state_publication_is_transitioned_and_runtime_invalidation_replays
 }
 
 #[test]
+fn targeted_chrome_invalidation_replays_only_the_newly_published_client() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, true, true);
+    let existing = (42, 1);
+    let attaching = (42, 2);
+
+    let initial = screen.pending_status_bar_publication(vec![existing, attaching], vec![]);
+    assert_eq!(initial.show, vec![existing, attaching]);
+    screen.commit_status_bar_publication(&initial);
+
+    // Non-chrome / untracked runtimes report no invalidated state so they do
+    // not force extra session broadcasts on load.
+    assert!(!screen.invalidate_status_bar_state_for_target(999, None));
+    assert!(!screen.invalidate_status_bar_state_for_target(999, Some(2)));
+
+    // Per-client attach load invalidates only the newly published client target
+    // while keeping sibling clients silent.
+    assert!(screen.invalidate_status_bar_state_for_target(42, Some(2)));
+    assert!(!screen.invalidate_status_bar_state_for_target(42, Some(2)));
+
+    let replay = screen.pending_status_bar_publication(vec![existing, attaching], vec![]);
+    assert_eq!(replay.show, vec![attaching]);
+    assert!(replay.hide.is_empty());
+}
+
+#[test]
+fn add_client_wakes_stale_status_bar_visibility_for_reused_client_id() {
+    let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, true, true);
+    let (to_plugin, _plugin_receiver): ChannelWithContext<PluginInstruction> =
+        channels::unbounded();
+    screen.bus.senders.to_plugin = Some(SenderWithContext::new(to_plugin));
+    new_tab_with_status_bar_and_worker(&mut screen, 0, 1, 42, 99);
+    screen.active_tab_ids.clear();
+    screen
+        .last_emitted_status_bar_visibility
+        .insert((42, 1), true);
+
+    screen.add_client(1, false).unwrap();
+
+    let (active, hidden) = screen.status_bar_plugin_target_transition();
+    let publication = screen.pending_status_bar_publication(active, hidden);
+    assert_eq!(publication.show, vec![(42, 1)]);
+    assert!(publication.hide.is_empty());
+}
+
+#[test]
 fn status_bar_publication_suppresses_stable_hidden_targets_and_replays_on_show() {
     let mut screen = create_new_screen(Size { cols: 80, rows: 24 }, true, true);
     let (to_plugin, _plugin_receiver): ChannelWithContext<PluginInstruction> =

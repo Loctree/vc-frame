@@ -249,7 +249,7 @@ Windows MSI packages, checksums, GPG signatures, `manifest.json`, and a served
 installer:
 
 ```bash
-VCFRAME_GPG_FINGERPRINT=<pinned-fingerprint> \
+VCFRAME_GPG_FINGERPRINT=8868139E8A9A2291D067135FB979B60C7079E4D4 \
   sh -c "$(curl -fsSL https://github.com/vetcoders/vc-frame/releases/latest/download/install.sh)"
 vc-frame --version
 ```

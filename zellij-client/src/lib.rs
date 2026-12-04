@@ -1516,6 +1516,29 @@ pub fn start_client(
     reconnect_to_session
 }
 
+const MIN_BACKGROUND_COLS: usize = 20;
+const MAX_BACKGROUND_COLS: usize = 1000;
+const MIN_BACKGROUND_ROWS: usize = 10;
+const MAX_BACKGROUND_ROWS: usize = 400;
+
+fn parse_detached_default_terminal_size(cols_env: Option<&str>, rows_env: Option<&str>) -> Size {
+    let cols = cols_env
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(envs::DEFAULT_BACKGROUND_COLS)
+        .clamp(MIN_BACKGROUND_COLS, MAX_BACKGROUND_COLS);
+    let rows = rows_env
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(envs::DEFAULT_BACKGROUND_ROWS)
+        .clamp(MIN_BACKGROUND_ROWS, MAX_BACKGROUND_ROWS);
+    Size { cols, rows }
+}
+
+fn detached_default_terminal_size(os_input: &dyn ClientOsApi) -> Size {
+    let cols_env = os_input.env_variable(envs::VC_FRAME_DEFAULT_COLS_ENV_KEY);
+    let rows_env = os_input.env_variable(envs::VC_FRAME_DEFAULT_ROWS_ENV_KEY);
+    parse_detached_default_terminal_size(cols_env.as_deref(), rows_env.as_deref())
+}
+
 pub fn start_server_detached(
     mut os_input: Box<dyn ClientOsApi>,
     cli_args: CliArgs,
@@ -1526,6 +1549,7 @@ pub fn start_server_detached(
     envs::set_zellij("0".to_string());
     config.env.set_vars();
 
+    let background_size = detached_default_terminal_size(os_input.as_ref());
     let should_start_web_server = config_options.web_server.unwrap_or(false);
 
     let create_ipc_pipe = || -> std::path::PathBuf {
@@ -1549,8 +1573,7 @@ pub fn start_server_detached(
                     path_to_layout.display().to_string(),
                     LayoutMetadata::default(),
                 )),
-                terminal_window_size: Size { cols: 50, rows: 50 }, // static number until a
-                // client connects
+                terminal_window_size: background_size,
                 data_dir: cli_args.data_dir.clone(),
                 is_debug: cli_args.debug,
                 max_panes: cli_args.max_panes,
@@ -1604,8 +1627,7 @@ pub fn start_server_detached(
                             )
                         })
                 }),
-                terminal_window_size: Size { cols: 50, rows: 50 }, // static number until a
-                // client connects
+                terminal_window_size: background_size,
                 data_dir: cli_args.data_dir.clone(),
                 is_debug: cli_args.debug,
                 max_panes: cli_args.max_panes,
@@ -1990,6 +2012,60 @@ mod workspace_projection_readiness_tests {
             started.elapsed() < Duration::from_secs(1),
             "busy-host send must stay bounded, elapsed {:?}",
             started.elapsed()
+        );
+    }
+}
+
+#[cfg(test)]
+mod start_server_detached_tests {
+    use super::parse_detached_default_terminal_size;
+    use zellij_utils::pane_size::Size;
+
+    #[test]
+    fn defaults_to_120x40_when_env_is_unset() {
+        assert_eq!(
+            parse_detached_default_terminal_size(None, None),
+            Size {
+                cols: 120,
+                rows: 40,
+            }
+        );
+    }
+
+    #[test]
+    fn respects_valid_env_overrides() {
+        assert_eq!(
+            parse_detached_default_terminal_size(Some(" 160 "), Some("52")),
+            Size {
+                cols: 160,
+                rows: 52,
+            }
+        );
+    }
+
+    #[test]
+    fn falls_back_on_invalid_or_blank_values() {
+        assert_eq!(
+            parse_detached_default_terminal_size(Some("nope"), Some("   ")),
+            Size {
+                cols: 120,
+                rows: 40,
+            }
+        );
+    }
+
+    #[test]
+    fn clamps_out_of_range_values_safely() {
+        assert_eq!(
+            parse_detached_default_terminal_size(Some("0"), Some("5")),
+            Size { cols: 20, rows: 10 }
+        );
+        assert_eq!(
+            parse_detached_default_terminal_size(Some("9999"), Some("9999")),
+            Size {
+                cols: 1000,
+                rows: 400,
+            }
         );
     }
 }
