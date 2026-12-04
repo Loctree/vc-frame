@@ -33,6 +33,10 @@ pub fn set_session_name(v: String) {
 pub const SOCKET_DIR_ENV_KEY: &str = "ZELLIJ_SOCKET_DIR";
 pub const VC_FRAME_SOCKET_DIR_ENV_KEY: &str = "VC_FRAME_SOCKET_DIR";
 pub const VC_FRAME_SERVER_FOREGROUND_ENV_KEY: &str = "VC_FRAME_SERVER_FOREGROUND";
+pub const VC_FRAME_DEFAULT_COLS_ENV_KEY: &str = "VC_FRAME_DEFAULT_COLS";
+pub const VC_FRAME_DEFAULT_ROWS_ENV_KEY: &str = "VC_FRAME_DEFAULT_ROWS";
+pub const DEFAULT_BACKGROUND_COLS: usize = 120;
+pub const DEFAULT_BACKGROUND_ROWS: usize = 40;
 pub fn get_socket_dir() -> Result<String> {
     aliased_var(VC_FRAME_SOCKET_DIR_ENV_KEY, SOCKET_DIR_ENV_KEY)
 }
