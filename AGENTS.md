@@ -601,15 +601,15 @@ We ship.
 
 | Field                      | Value |
 | -------------------------- | ----- |
-| Name                       |       |
-| Purpose                    |       |
-| Primary language and stack |       |
-| Runtime surfaces           |       |
-| Build command              |       |
-| Test command               |       |
-| Lint command               |       |
-| Release command            |       |
-| Generated artifacts        |       |
+| Name                       | `vc-frame` |
+| Purpose                    | Vetcoders terminal workspace and session multiplexer for Vibecrafted operator and multi-agent workflows |
+| Primary language and stack | Rust (Edition 2024, rustc 1.95), WASI plugins (`wasm32-wasip1`), Python 3 E2E/contract harnesses |
+| Runtime surfaces           | CLI (`vc-frame`), Unix/Windows session server (`--server`), built-in WASI chrome plugins (`session-manager`, `compact-bar`, `status-bar`, `strider`, `vc-tab-title`), embedded web client |
+| Build command              | `cargo check --workspace` / `make build` (`make release-binary` for donor builds) |
+| Test command               | `cargo test --workspace` and `python3 tools/release_contract_test.py` |
+| Lint command               | `cargo clippy --workspace --all-targets -- -D warnings` |
+| Release command            | `make release-preflight` / `make release-tag TAG=vX.Y.Z` / `make release-push TAG=vX.Y.Z` |
+| Generated artifacts        | `zellij-utils/assets/plugins/*.wasm` (via `make plugins`), `zellij-utils/assets/prost/*.rs` |
 
 ---
 
@@ -617,13 +617,13 @@ We ship.
 
 | Area                       | Description |
 | -------------------------- | ----------- |
-| Primary source directories |             |
-| Runtime entry points       |             |
-| Public APIs                |             |
-| Internal-only modules      |             |
-| Configuration files        |             |
-| Persistence or state       |             |
-| External integrations      |             |
+| Primary source directories | `src/` (CLI entry, clinic/doctor, project prepare, triage), `zellij-server/src/` (screen, tab, panes, PTY, route, plugins), `zellij-client/src/` (terminal client, input, web client), `zellij-utils/src/` (shared types, IPC, config, KDL, sessions), `default-plugins/*` (WASI UI plugins), `xtask/` (build/CI tasks) |
+| Runtime entry points       | `src/main.rs`, `src/commands.rs`, `zellij-server/src/lib.rs::start_server`, `zellij-client/src/lib.rs::start_client` |
+| Public APIs                | CLI subcommands (`attach`, `visit`, `action`, `setup`, `doctor`, `repair`, `prepare-project`), `zellij-tile` plugin shim, IPC/protobuf contracts in `zellij-utils/src/plugin_api/` |
+| Internal-only modules      | `zellij-server/src/panes/`, `zellij-server/src/tab/`, `zellij-server/src/ui/`, `xtask/src/` |
+| Configuration files        | `zellij-utils/assets/config/default.kdl`, `zellij-utils/assets/layouts/*.kdl`, runtime override `$VC_FRAME_CONFIG_DIR` (`~/.config/vibecrafted/vc-frame`) |
+| Persistence or state       | Session sockets under `/tmp/vc-frame-<uid>/contract_version_*`, session resurrection state and layout metadata in cache/data dirs |
+| External integrations      | Mutualism donor contract with `Vibecrafted.app` (`make release-binary`), `vc-terminal` key contract v3 (`docs/ALACRITTY_INTEGRATION.md`), `vc-agent-workshop.py` |
 
 ---
 
@@ -631,57 +631,61 @@ We ship.
 
 ### Before Editing
 
--
+- Run `loct slice <file>` (or `loctree-mcp` `slice`) to inspect dependencies and consumers, especially on high fan-in hubs (`zellij-utils/src/data.rs`, `zellij-tile/src/prelude.rs`, `zellij-utils/src/input/layout.rs`, `zellij-server/src/screen.rs`, `zellij-server/src/tab/mod.rs`).
 
 ### Before Refactoring
 
--
+- Run `loct impact <file>` to measure blast radius across `zellij-server`, `zellij-client`, `zellij-utils`, and `default-plugins/*`.
 
 ### Before Deleting
 
--
+- Verify zero live consumers via `loct impact <file>` and `loct find --literal`, and ensure `tools/release_contract_test.py` invariants remain intact.
 
 ### Before Adding Dependencies
 
--
+- Check workspace dependencies in root `Cargo.toml`, verify `x86_64-unknown-linux-musl`, `aarch64-apple-darwin`, and `x86_64-pc-windows-msvc` portability, and avoid duplicating existing crates.
 
 ### Before Changing Public APIs
 
--
+- Preserve Vibecrafted fleet contracts (`list-sessions --no-formatting`, `action list-panes --json --all`, `VC_FRAME_PANE_ID`, `VC_FRAME_SESSION_NAME`, and Key Contract v3).
 
 ### Before Changing Distribution Artifacts
 
--
+- Read `docs/RELEASE.md` and run `python3 tools/release_contract_test.py` and `python3 tools/release_sync.py check --require-version-section`.
 
 ### Before Changing Generated Files
 
-- ***
+- When modifying `default-plugins/*`, rebuild and verify embedded WASI assets via `make plugins && make plugins-parity`.
+
+---
 
 ## Verification Expectations
 
 | Scenario                  | Minimum Verification |
 | ------------------------- | -------------------- |
-| Small edits               |                      |
-| Behavior changes          |                      |
-| Release-impacting changes |                      |
+| Small edits               | `cargo check --workspace` + targeted unit test |
+| Behavior changes          | `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test --workspace` + relevant PTY test in `zellij-server/tests/` |
+| Release-impacting changes | `python3 tools/release_contract_test.py` + `python3 tools/darwin_signing_test.py` + `make plugins-parity` |
 
 ### Known Slow Or Flaky Checks
 
--
+- Full PTY/Chromium E2E suites in `zellij-server/tests/*.py` spawn real server and headless browser processes; run targeted PTY scripts for the modified surface first.
 
 ### Checks Requiring Secrets Or External Services
 
-- ***
+- Live Apple Developer ID signing and notarization require `LOCTREE_MACOS_*` / `VC_CERT_*` and `VC_NOTARY_*` secrets (`tools/darwin_signing_test.py` exercises the contract offline with mocks).
+
+---
 
 ## Safety Boundaries
 
 Do not modify:
 
--
+- Signed release tags or `tools/install.sh` GPG verification invariants without updating and running `tools/release_contract_test.py`.
 
 Do not delete:
 
--
+- Built-in Vibecrafted layouts (`zellij-utils/assets/layouts/vibecrafted*.kdl`), donor Makefile targets (`release`, `release-binary`, `install`), or `VC_FRAME_*` environment contracts.
 
 Do not globally reformat unless explicitly requested.
 
