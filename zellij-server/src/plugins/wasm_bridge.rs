@@ -2666,13 +2666,6 @@ impl WasmBridge {
                     &publish_hook,
                 ) {
                     Ok(plugin_list) => {
-                        // Reload keeps the pane/runtime id but replaces its
-                        // WASM state. Screen must replay targeted chrome state
-                        // on its next publication rather than treating this
-                        // identity as already initialized.
-                        let _ = senders.send_to_screen(
-                            ScreenInstruction::InvalidateChromePluginState(plugin_id),
-                        );
                         handle_plugin_successful_loading(&senders, plugin_id, plugin_list);
                     },
                     Err(e) => handle_plugin_loading_failure(
@@ -3906,6 +3899,17 @@ impl WasmBridge {
                     &publish_hook,
                 ) {
                     Ok(_plugin_list) => {
+                        // AddClient publishes a brand-new WASM instance for
+                        // this client after ScreenInstruction::AddClient may
+                        // have already committed chrome visibility while
+                        // WasmBridge skipped caching the refreshable signal.
+                        // Invalidate only this exact target so the freshly
+                        // published status bar wakes without churning siblings.
+                        let _ =
+                            senders.send_to_screen(ScreenInstruction::InvalidateChromePluginState(
+                                plugin_id,
+                                Some(client_id),
+                            ));
                         let _ =
                             senders.send_to_screen(ScreenInstruction::RequestStateUpdateForPlugins);
                         let _ = senders.send_to_background_jobs(
@@ -5326,6 +5330,14 @@ fn handle_plugin_successful_loading(
     plugin_list: BTreeMap<PluginId, RunPlugin>,
 ) {
     let _ = senders.send_to_background_jobs(BackgroundJob::StopPluginLoadingAnimation(plugin_id));
+    // Initial loads, layout activations, and reloads all publish fresh WASM
+    // instances that start idle. Screen may already have committed chrome
+    // visibility before publication while WasmBridge dropped the refreshable
+    // signal for the pending load; invalidate before requesting state so
+    // active status-bar instances always receive their initial visibility.
+    let _ = senders.send_to_screen(ScreenInstruction::InvalidateChromePluginState(
+        plugin_id, None,
+    ));
     let _ = senders.send_to_screen(ScreenInstruction::RequestStateUpdateForPlugins);
     let _ = senders.send_to_background_jobs(BackgroundJob::ReportPluginList(plugin_list));
 }
@@ -8994,6 +9006,65 @@ mod layout_plugin_transaction_tests {
             "{background:?}"
         );
         assert!(bridge.deferred_subscription_effects.is_empty());
+    }
+
+    #[test]
+    fn per_client_and_initial_plugin_loads_invalidate_chrome_visibility_before_state_refresh() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (senders, plugin_rx, screen_rx) = capturing_senders();
+        let (mut bridge, transaction_id, ids, authority) =
+            real_activation_bridge_with(&dirs, senders, &[7]);
+        let tracker = bridge.layout_plugin_reservations[&transaction_id]
+            .tracker
+            .clone();
+        bridge
+            .resolve_layout_plugins(transaction_id, LayoutPluginResolution::Activate, ids)
+            .unwrap();
+        assert!(tracker.wait_for_idle(Duration::from_secs(60)));
+        let _ = drive_actor_until_apply_cached(&mut bridge, &plugin_rx, authority);
+
+        let initial_screen_instructions: Vec<_> = screen_rx
+            .try_iter()
+            .map(|(instruction, _)| instruction)
+            .collect();
+        let initial_invalidate_pos = initial_screen_instructions.iter().position(|instruction| {
+            matches!(
+                instruction,
+                ScreenInstruction::InvalidateChromePluginState(pid, None) if *pid == authority
+            )
+        });
+        let initial_refresh_pos = initial_screen_instructions.iter().position(|instruction| {
+            matches!(instruction, ScreenInstruction::RequestStateUpdateForPlugins)
+        });
+        assert!(
+            initial_invalidate_pos.is_some()
+                && initial_refresh_pos.is_some()
+                && initial_invalidate_pos < initial_refresh_pos,
+            "initial load must invalidate chrome visibility before requesting a state refresh: {initial_screen_instructions:?}"
+        );
+
+        bridge.add_client(8).unwrap();
+        let _ = drive_actor_until_apply_cached(&mut bridge, &plugin_rx, authority);
+
+        let attach_screen_instructions: Vec<_> = screen_rx
+            .try_iter()
+            .map(|(instruction, _)| instruction)
+            .collect();
+        let attach_invalidate_pos = attach_screen_instructions.iter().position(|instruction| {
+            matches!(
+                instruction,
+                ScreenInstruction::InvalidateChromePluginState(pid, Some(8)) if *pid == authority
+            )
+        });
+        let attach_refresh_pos = attach_screen_instructions.iter().position(|instruction| {
+            matches!(instruction, ScreenInstruction::RequestStateUpdateForPlugins)
+        });
+        assert!(
+            attach_invalidate_pos.is_some()
+                && attach_refresh_pos.is_some()
+                && attach_invalidate_pos < attach_refresh_pos,
+            "AddClient per-client load must invalidate that client's chrome visibility before requesting a state refresh: {attach_screen_instructions:?}"
+        );
     }
 
     #[test]
