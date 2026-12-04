@@ -440,7 +440,8 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     // order or subset (e.g. only MEM|DISK|HEALTH when LIVE is zero/absent).
     let live_replace = Regex::new(r"LIVE[ \t]+(?:\d+|\?)(?:↗)?[ \t]*").unwrap();
     let rail_live_replace = Regex::new(r"Live (?:\d+|…)").unwrap();
-    let cockpit_seg_replace = Regex::new(r"(?:\| )?(?:CPU|MEM|DISK|HDD|HEALTH) [^|\n]*").unwrap();
+    let cockpit_seg_replace =
+        Regex::new(r"(?:\| )?(?:(?:CPU|MEM|DISK|HDD) [^|\n]*|HEALTH (?:ok|!!|!|\?))").unwrap();
     // Rotating startup tips and the default-mode bottom tip chip row race with
     // snapshot timing (present/absent, and tip body changes). Strip them so
     // chrome diffs stay about layout, not tip rotation.
@@ -701,6 +702,23 @@ fn snapshot_normalization_keeps_generation_semver_and_drops_build_sha() {
     assert_eq!(
         account_for_races_in_snapshot(
             "                                                                       e2e-test !\n"
+                .to_owned()
+        ),
+        "STATUS\n"
+    );
+    // When host vitals populate on Locked bars, center projection is shed; the
+    // HEALTH strip must not swallow the trailing generation chip that marks the
+    // status row for collapse.
+    assert_eq!(
+        account_for_races_in_snapshot(
+            " ⌃g  LOCK          LIVE  ? | CPU  120% | MEM   4.2/ 16G | DISK  30G | HEALTH ok 4.6.1+g455a3063 ?\n"
+                .to_owned()
+        ),
+        "STATUS\n"
+    );
+    assert_eq!(
+        account_for_races_in_snapshot(
+            " ⌃g  LOCK          LIVE  ? | CPU  120% | MEM   4.2/ 16G | DISK  30G | HEALTH !! GEN ?\n"
                 .to_owned()
         ),
         "STATUS\n"
