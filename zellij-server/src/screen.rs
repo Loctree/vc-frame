@@ -6171,17 +6171,35 @@ impl Screen {
     }
 
     pub fn update_pixel_dimensions(&mut self, pixel_dimensions: PixelDimensions) {
+        let previous_cell_size = *self.character_cell_size.borrow();
         self.pixel_dimensions.merge(pixel_dimensions);
         if let Some(character_cell_size) = self.pixel_dimensions.character_cell_size {
-            *self.character_cell_size.borrow_mut() = Some(character_cell_size);
-        } else if let Some(text_area_size) = self.pixel_dimensions.text_area_size {
+            if character_cell_size.height > 0 && character_cell_size.width > 0 {
+                *self.character_cell_size.borrow_mut() = Some(character_cell_size);
+            }
+        } else if let Some(text_area_size) = self.pixel_dimensions.text_area_size
+            && self.size.rows > 0
+            && self.size.cols > 0
+        {
             let character_cell_size_height = text_area_size.height / self.size.rows;
             let character_cell_size_width = text_area_size.width / self.size.cols;
-            let character_cell_size = SizeInPixels {
-                height: character_cell_size_height,
-                width: character_cell_size_width,
-            };
-            *self.character_cell_size.borrow_mut() = Some(character_cell_size);
+            if character_cell_size_height > 0 && character_cell_size_width > 0 {
+                let character_cell_size = SizeInPixels {
+                    height: character_cell_size_height,
+                    width: character_cell_size_width,
+                };
+                *self.character_cell_size.borrow_mut() = Some(character_cell_size);
+            }
+        }
+        let updated_cell_size = *self.character_cell_size.borrow();
+        if updated_cell_size.is_some() && updated_cell_size != previous_cell_size {
+            for tab in self.tabs.values_mut() {
+                let _ = tab.refresh_terminal_pixel_sizes();
+            }
+            let _ = self
+                .bus
+                .senders
+                .send_to_pty_writer(PtyWriteInstruction::ApplyCachedResizes);
         }
     }
 
@@ -6456,6 +6474,7 @@ impl Screen {
             HostQuery::CharacterCellPixelSize => self
                 .pixel_dimensions
                 .character_cell_size
+                .or_else(|| *self.character_cell_size.borrow())
                 .map(|dims| format!("\x1b[6;{};{}t", dims.height, dims.width).into_bytes())
                 .unwrap_or_default(),
             HostQuery::DefaultForeground { terminator }

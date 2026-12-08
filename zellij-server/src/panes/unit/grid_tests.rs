@@ -6468,3 +6468,43 @@ fn repeated_alternate_screen_entry_1049_clears_active_screen_and_restores_primar
     assert_eq!(grid.dump_screen(false), "PRIMARY");
     assert_eq!((grid.cursor.x, grid.cursor.y), primary_cursor);
 }
+
+#[test]
+fn alt_screen_resize_updates_horizontal_tabstops_for_tab_and_cbt() {
+    let mut grid = create_grid_with_size_and_raw(20, 78, b"");
+    feed_bytes(&mut grid, b"\x1b[?1049h");
+
+    // Grow pane wider while in alternate screen (e.g. background 120x40 -> 140x45).
+    grid.change_size(45, 140);
+
+    // At 1-indexed col 90 (0-indexed 89): CBT (CSI Z) must land at 0-indexed 88,
+    // and HT (\t) must land at 0-indexed 96 (not stale 72 / right-edge 139).
+    feed_bytes(&mut grid, b"\x1b[5;90H\x1b[Z");
+    assert_eq!(grid.cursor.x, 88);
+
+    feed_bytes(&mut grid, b"\x1b[6;90H\t");
+    assert_eq!(grid.cursor.x, 96);
+}
+
+#[test]
+fn decst8c_csi_question_5_w_restores_eight_column_tabstops() {
+    let mut grid = create_grid_with_size_and_raw(10, 80, b"");
+    // Clear all tabstops via TBC (CSI 3 g), then restore via DECST8C (CSI ? 5 W).
+    feed_bytes(&mut grid, b"\x1b[3g\x1b[?5W");
+
+    feed_bytes(&mut grid, b"\x1b[1;3H\t");
+    assert_eq!(grid.cursor.x, 8);
+
+    feed_bytes(&mut grid, b"\x1b[1;27H\x1b[Z");
+    assert_eq!(grid.cursor.x, 24);
+}
+
+#[test]
+fn dch_at_pending_wrap_margin_does_not_overflow_row_width() {
+    let mut grid = create_grid_with_size_and_raw(4, 8, b"12345678");
+    assert_eq!(grid.cursor.x, 8, "cursor should be in pending-wrap state");
+
+    feed_bytes(&mut grid, b"\x1b[2P");
+    assert_eq!(grid.cursor.x, 7);
+    assert_eq!(grid.viewport[0].width(), 8);
+}

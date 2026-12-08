@@ -1310,10 +1310,17 @@ impl Grid {
             return;
         }
         if self.alternate_screen_state.is_some() {
-            // in alternate screen we do nothing but log the new size, the program in the terminal
-            // is in control now...
+            // In alternate screen the running application owns viewport reflow,
+            // but tabstops, cursor bounds, and pixel geometry must still match
+            // the resized viewport so HT/CBT do not jump to stale columns.
+            if new_columns != self.width {
+                self.horizontal_tabstops = create_horizontal_tabstops(new_columns);
+            }
             self.height = new_rows;
             self.width = new_columns;
+            self.cursor.x = self.cursor.x.min(new_columns.saturating_sub(1));
+            self.cursor.y = self.cursor.y.min(new_rows.saturating_sub(1));
+            self.sixel_grid.character_cell_size_possibly_changed();
             self.set_scroll_region_to_viewport_size();
             self.output_buffer.update_all_lines();
             return;
@@ -2147,7 +2154,7 @@ impl Grid {
     }
     pub fn move_cursor_to(&mut self, x: usize, y: usize, pad_character: TerminalCharacter) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
-        self.cursor.x = std::cmp::min(self.width - 1, x);
+        self.cursor.x = std::cmp::min(self.width.saturating_sub(1), x);
         let y_offset = if self.erasure_mode {
             scroll_region_top
         } else {
@@ -2298,12 +2305,13 @@ impl Grid {
     }
     pub fn move_cursor_to_line(&mut self, line: usize, pad_character: TerminalCharacter) {
         self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
-        self.cursor.y = std::cmp::min(self.height - 1, line);
+        self.cursor.y = std::cmp::min(self.height.saturating_sub(1), line);
         self.pad_lines_until(self.cursor.y, pad_character);
         let pad_character = EMPTY_TERMINAL_CHARACTER;
         self.pad_current_line_until(self.cursor.x, pad_character);
     }
     pub fn replace_with_empty_chars(&mut self, count: usize, empty_char_style: RcCharacterStyles) {
+        self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
         let mut empty_character = EMPTY_TERMINAL_CHARACTER;
         empty_character.styles = empty_char_style;
         let pad_until = std::cmp::min(self.width, self.cursor.x + count);
@@ -2316,6 +2324,7 @@ impl Grid {
         }
     }
     fn erase_characters(&mut self, count: usize, empty_char_style: RcCharacterStyles) {
+        self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
         let mut empty_character = EMPTY_TERMINAL_CHARACTER;
         empty_character.styles = empty_char_style;
         if let Some(current_row) = self.viewport.get_mut(self.cursor.y) {
@@ -2324,7 +2333,7 @@ impl Grid {
                 let padding_count = self.width - current_row.width_cached();
                 let mut columns_padding =
                     VecDeque::from(vec![EMPTY_TERMINAL_CHARACTER; padding_count]);
-                current_row.columns.append(&mut columns_padding);
+                current_row.append(&mut columns_padding);
             }
             for _ in 0..count {
                 let deleted_character = current_row.delete_and_return_character(self.cursor.x);
@@ -2356,6 +2365,7 @@ impl Grid {
         self.cursor_key_mode = false;
         self.clear_viewport_before_rendering = true;
         self.cursor = Cursor::new(0, 0, self.styled_underlines);
+        self.horizontal_tabstops = create_horizontal_tabstops(self.width);
         self.saved_cursor_position = None;
         self.active_charset = Default::default();
         self.erasure_mode = false;
@@ -4386,6 +4396,7 @@ impl Perform for Grid {
         } else if c == 'u' {
             self.restore_cursor_position();
         } else if c == '@' {
+            self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
             let count = next_param_or(1);
             for _ in 0..count {
                 let mut pad_character = EMPTY_TERMINAL_CHARACTER;
@@ -4436,6 +4447,11 @@ impl Perform for Grid {
                 let xtversion = format!("\u{1b}P>|Zellij({})\u{1b}\\", version);
                 self.pending_pty_replies
                     .push_back(PendingPtyReply::Bytes(xtversion.as_bytes().to_vec()));
+            }
+        } else if c == 'W' && intermediates == [b'?'] {
+            // DECST8C (CSI ? 5 W) — Reset horizontal tab stops to every 8 columns.
+            if next_param_or(0) == 5 {
+                self.horizontal_tabstops = create_horizontal_tabstops(self.width);
             }
         } else if c == 'Z' {
             for _ in 0..next_param_or(1) {
