@@ -15980,6 +15980,43 @@ fn empty_reply_falls_back_to_cached_pixel_dimensions() {
 }
 
 #[test]
+fn empty_reply_for_16t_falls_back_to_derived_character_cell_size() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+    let pane = PaneId::Terminal(1);
+    // Simulate host terminal (like vc-terminal) answering CSI 14t only, not CSI 16t.
+    screen.update_pixel_dimensions(PixelDimensions {
+        character_cell_size: None,
+        text_area_size: Some(SizeInPixels {
+            height: 360,
+            width: 720,
+        }),
+    });
+
+    let token = screen.forward_host_query(pane, HostQuery::CharacterCellPixelSize);
+    let _ = capture.drain_forward_queries();
+    screen
+        .handle_forwarded_reply_from_host(token, Vec::new())
+        .expect("ok");
+    let writes = capture.drain_pty_writes();
+    assert_eq!(std::str::from_utf8(&writes[0].0).unwrap(), "\u{1b}[6;18;9t");
+}
+
+#[test]
+fn update_pixel_dimensions_guards_zero_screen_size() {
+    let size = Size { cols: 0, rows: 0 };
+    let (mut screen, _capture) = create_new_screen_with_forward_capture(size);
+    screen.update_pixel_dimensions(PixelDimensions {
+        character_cell_size: None,
+        text_area_size: Some(SizeInPixels {
+            height: 360,
+            width: 720,
+        }),
+    });
+    assert_eq!(*screen.character_cell_size.borrow(), None);
+}
+
+#[test]
 fn empty_reply_falls_back_to_cached_palette_register() {
     let size = Size { cols: 80, rows: 20 };
     let (mut screen, capture) = create_new_screen_with_forward_capture(size);

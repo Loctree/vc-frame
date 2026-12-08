@@ -48,10 +48,9 @@ pub(crate) fn stdin_loop(
 
         if can_query_terminal {
             let query_string = build_startup_query_string();
-            let _ = os_input
-                .get_stdout_writer()
-                .write(query_string.as_bytes())
-                .unwrap();
+            let mut stdout = os_input.get_stdout_writer();
+            let _ = stdout.write_all(query_string.as_bytes());
+            let _ = stdout.flush();
         }
     }
 

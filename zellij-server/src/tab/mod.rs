@@ -5047,6 +5047,26 @@ impl Tab {
         }
         Ok(())
     }
+    pub fn refresh_terminal_pixel_sizes(&mut self) -> Result<()> {
+        let err_context = || format!("failed to refresh terminal pixel sizes for tab {}", self.id);
+        for (pane_id, pane) in self
+            .tiled_panes
+            .get_panes()
+            .chain(self.floating_panes.get_panes())
+        {
+            if matches!(pane_id, PaneId::Terminal(_)) {
+                resize_pty!(pane, self.os_api, self.senders, self.character_cell_size)
+                    .with_context(err_context)?;
+            }
+        }
+        for (_, pane) in self.suppressed_panes.values() {
+            if matches!(pane.pid(), PaneId::Terminal(_)) {
+                resize_pty!(pane, self.os_api, self.senders, self.character_cell_size)
+                    .with_context(err_context)?;
+            }
+        }
+        Ok(())
+    }
     pub fn resize(&mut self, client_id: ClientId, strategy: ResizeStrategy) -> Result<()> {
         let err_context = || "unable to resize pane".to_string();
         if self.floating_panes.panes_are_visible() {
