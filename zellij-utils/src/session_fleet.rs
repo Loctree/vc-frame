@@ -755,7 +755,7 @@ pub fn format_agent_aware_session_line(summary: &SessionFleetSummary) -> String 
         } else if summary.agents_alive > 0 {
             format!("\u{1b}[33;1m{} alive\u{1b}[m", summary.agents_alive)
         } else {
-            format!("\u{1b}[31;1m0 alive\u{1b}[m")
+            "\u{1b}[31;1m0 alive\u{1b}[m".to_string()
         };
         format!(
             "— \u{1b}[1m{} {}\u{1b}[m ({}){}",

@@ -139,21 +139,24 @@ pub fn serialize_session_layout(
 
 fn serialize_tab(
     tab_name: String,
-    tab_instance_id: String,
-    is_focused: bool,
-    hide_floating_panes: bool,
+    tab: TabLayoutManifest,
     cwd: &Option<PathBuf>,
-    tiled_panes: &[PaneLayoutManifest],
-    floating_panes: &[PaneLayoutManifest],
     pane_contents: &mut BTreeMap<String, String>,
 ) -> Option<KdlNode> {
+    let TabLayoutManifest {
+        tiled_panes,
+        floating_panes,
+        is_focused,
+        hide_floating_panes,
+        tab_instance_id,
+    } = tab;
     let mut serialized_tab = KdlNode::new("tab");
     // Manifests capture the full current canvas, including explicit no-layer tabs.
     serialized_tab.push(KdlEntry::new_prop("canvas_state", "materialized"));
     let mut serialized_tab_children = KdlDocument::new();
-    match get_tiled_panes_layout_from_panegeoms(tiled_panes, None) {
+    match get_tiled_panes_layout_from_panegeoms(&tiled_panes, None) {
         Some(tiled_panes_layout) => {
-            let floating_panes_layout = get_floating_panes_layout_from_panegeoms(floating_panes);
+            let floating_panes_layout = get_floating_panes_layout_from_panegeoms(&floating_panes);
             let tiled_panes = if tiled_panes_layout.children_split_direction
                 != SplitDirection::default()
                 || tiled_panes_layout.children_are_stacked
@@ -781,19 +784,7 @@ fn serialize_multiple_tabs(
     // checkpoint survives until a later complete capture can replace it.
     let mut serialized_tabs: Vec<KdlNode> = vec![];
     for (tab_name, tab_layout_manifest) in tabs {
-        let tiled_panes = tab_layout_manifest.tiled_panes;
-        let floating_panes = tab_layout_manifest.floating_panes;
-        let hide_floating_panes = tab_layout_manifest.hide_floating_panes;
-        let serialized = serialize_tab(
-            tab_name.clone(),
-            tab_layout_manifest.tab_instance_id,
-            tab_layout_manifest.is_focused,
-            hide_floating_panes,
-            cwd,
-            &tiled_panes,
-            &floating_panes,
-            pane_contents,
-        );
+        let serialized = serialize_tab(tab_name.clone(), tab_layout_manifest, cwd, pane_contents);
         if let Some(serialized) = serialized {
             serialized_tabs.push(serialized);
         } else {

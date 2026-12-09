@@ -14,6 +14,7 @@ enum KittyKeysParsingState {
 /// Outcome of `KittyKeyboardParser::feed()`. One chunk can carry any
 /// number of complete sequences (SSH and PTY buffering coalesce fast
 /// keypresses into a single read) plus at most one unresolved tail.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct KittyFeedResult {
     /// Every complete sequence resolved from this chunk, in order, each
@@ -28,6 +29,7 @@ pub struct KittyFeedResult {
     pub rest: KittyFeedRest,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub enum KittyFeedRest {
     /// Everything resolved; parser is back at Ground.
@@ -92,6 +94,7 @@ impl KittyKeyboardParser {
     /// * A byte that breaks the state machine resets to Ground and
     ///   reports `Passthrough` — the keys already resolved survive, and
     ///   the caller hands the unconsumed tail to the fallback parser.
+    #[cfg(test)]
     pub fn feed(&mut self, bytes: &[u8]) -> KittyFeedResult {
         let mut keys = vec![];
         let mut consumed_up_to = 0;
