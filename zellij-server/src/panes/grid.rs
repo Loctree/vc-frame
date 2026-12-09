@@ -1628,9 +1628,8 @@ impl Grid {
     ) -> Result<Option<RenderOutput>> {
         if self.lock_renders {
             if self
-                .lock_renders_since
-                .map(|since| since.elapsed() >= MAX_SYNC_RENDER_LOCK_DURATION)
-                .unwrap_or(false)
+                .synchronized_render_deadline()
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
                 self.lock_renders = false;
                 self.lock_renders_since = None;
@@ -3390,6 +3389,14 @@ impl Grid {
         self.pending_pty_replies.push_back(PendingPtyReply::Bytes(
             format!("\u{1b}[?997;{}n", code).into_bytes(),
         ));
+    }
+    pub(crate) fn synchronized_render_deadline(&self) -> Option<std::time::Instant> {
+        if self.lock_renders {
+            self.lock_renders_since
+                .map(|since| since + MAX_SYNC_RENDER_LOCK_DURATION)
+        } else {
+            None
+        }
     }
     pub fn lock_renders(&mut self) {
         self.lock_renders = true;

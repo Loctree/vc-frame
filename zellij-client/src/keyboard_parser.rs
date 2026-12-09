@@ -40,6 +40,12 @@ pub enum KittyFeedRest {
     Passthrough,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum KittyParseItem {
+    Key(KeyWithModifier, Vec<u8>),
+    Passthrough(Vec<u8>),
+}
+
 #[derive(Debug)]
 pub struct KittyKeyboardParser {
     state: KittyKeysParsingState,
@@ -169,6 +175,103 @@ impl KittyKeyboardParser {
             consumed_up_to,
             rest,
         }
+    }
+
+    /// Ordered, cross-chunk-safe tokenizer for mixed stdin reads.
+    ///
+    /// Preserves exact ordering when plain text, SGR mouse sequences
+    /// (`\x1b[<...M`), bracketed paste markers (`\x1b[200~`), and Kitty CSI-u
+    /// sequences arrive coalesced in the same `read()` or split across reads.
+    /// Incomplete Kitty prefixes stay stashed in `self.seq_bytes` until either
+    /// completed as `KittyParseItem::Key`, rejected as
+    /// `KittyParseItem::Passthrough`, or released on idle timeout by
+    /// `flush_incomplete()` — so `termwiz::InputParser` never receives orphaned
+    /// or duplicate prefix bytes.
+    pub fn feed_ordered(&mut self, bytes: &[u8]) -> Vec<KittyParseItem> {
+        let mut out: Vec<KittyParseItem> = Vec::new();
+        let push_passthrough = |out: &mut Vec<KittyParseItem>, slice: &[u8]| {
+            if slice.is_empty() {
+                return;
+            }
+            if let Some(KittyParseItem::Passthrough(buf)) = out.last_mut() {
+                buf.extend_from_slice(slice);
+            } else {
+                out.push(KittyParseItem::Passthrough(slice.to_vec()));
+            }
+        };
+
+        for &byte in bytes {
+            if matches!(self.state, KittyKeysParsingState::Ground) && byte != 0x1b {
+                push_passthrough(&mut out, &[byte]);
+                continue;
+            }
+            self.seq_bytes.push(byte);
+            let was_parsing_number = matches!(self.state, KittyKeysParsingState::ParsingNumber);
+            let was_parsing_modifiers =
+                matches!(self.state, KittyKeysParsingState::ParsingModifiers);
+            // Private CSI parameter markers (`<` for SGR mouse, `?`, `>`, `=`)
+            // are never Kitty keyboard sequences; flush immediately so split
+            // SGR mouse events pass straight through to termwiz.
+            let is_private_csi_marker = was_parsing_number
+                && self.number_bytes.is_empty()
+                && matches!(byte, b'<' | b'?' | b'>' | b'=');
+            if is_private_csi_marker || !self.advance(byte) {
+                let stashed = std::mem::take(&mut self.seq_bytes);
+                self.reset();
+                push_passthrough(&mut out, &stashed);
+                continue;
+            }
+            let completed = match self.state {
+                KittyKeysParsingState::DoneParsingWithU => Some(
+                    KeyWithModifier::from_bytes_with_u(&self.number_bytes, &self.modifier_bytes),
+                ),
+                KittyKeysParsingState::DoneParsingWithTilde => {
+                    Some(KeyWithModifier::from_bytes_with_tilde(
+                        &self.number_bytes,
+                        &self.modifier_bytes,
+                    ))
+                },
+                KittyKeysParsingState::ParsingNumber
+                    if was_parsing_number && is_csi_final_letter(byte) =>
+                {
+                    Some(KeyWithModifier::from_bytes_with_no_ending_byte(
+                        &self.number_bytes,
+                        &self.modifier_bytes,
+                    ))
+                },
+                KittyKeysParsingState::ParsingModifiers
+                    if was_parsing_modifiers && is_csi_final_letter(byte) =>
+                {
+                    let last_modifier = self.modifier_bytes.pop().unwrap();
+                    Some(KeyWithModifier::from_bytes_with_no_ending_byte(
+                        &[last_modifier],
+                        &self.modifier_bytes,
+                    ))
+                },
+                _ => None,
+            };
+            if let Some(result) = completed {
+                let seq = std::mem::take(&mut self.seq_bytes);
+                self.reset();
+                match result {
+                    Some(k) => out.push(KittyParseItem::Key(k, seq)),
+                    None => push_passthrough(&mut out, &seq),
+                }
+            }
+        }
+        out
+    }
+
+    /// Release any stashed incomplete prefix on idle timeout (e.g. a lone ESC
+    /// keypress) so the fallback parser can finalize it cleanly.
+    pub fn flush_incomplete(&mut self) -> Vec<u8> {
+        let stashed = std::mem::take(&mut self.seq_bytes);
+        self.reset();
+        stashed
+    }
+
+    pub fn has_incomplete(&self) -> bool {
+        !matches!(self.state, KittyKeysParsingState::Ground)
     }
 
     pub fn advance(&mut self, byte: u8) -> bool {

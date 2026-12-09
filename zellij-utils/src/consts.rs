@@ -325,15 +325,16 @@ mod not_wasm {
         ($assets:expr_2021, $plugin:literal) => {
             $assets.insert(
                 PathBuf::from("plugins").join($plugin),
-                include_bytes!(concat!(env!("VC_FRAME_PLUGIN_WASM_DIR"), "/", $plugin)).to_vec(),
+                include_bytes!(concat!(env!("VC_FRAME_PLUGIN_WASM_DIR"), "/", $plugin))
+                    as &'static [u8],
             );
         };
     }
 
     lazy_static! {
         // Zellij asset map
-        pub static ref ASSET_MAP: HashMap<PathBuf, Vec<u8>> = {
-            let mut assets = std::collections::HashMap::new();
+        pub static ref ASSET_MAP: HashMap<PathBuf, &'static [u8]> = {
+            let mut assets: HashMap<PathBuf, &'static [u8]> = std::collections::HashMap::new();
             add_plugin!(assets, "compact-bar.wasm");
             add_plugin!(assets, "status-bar.wasm");
             add_plugin!(assets, "tab-bar.wasm");
@@ -812,7 +813,8 @@ mod tests {
             let disk_bytes = std::fs::read(&on_disk)
                 .unwrap_or_else(|e| panic!("read {}: {e}", on_disk.display()));
             assert_eq!(
-                &disk_bytes, bytes,
+                disk_bytes.as_slice(),
+                *bytes,
                 "runtime ASSET_MAP bytes for {name} differ from the current-source build"
             );
 
@@ -844,7 +846,8 @@ mod tests {
         let mut perturbed = std::fs::read(plugins_dir.join(name)).expect("read about.wasm");
         perturbed.push(0xFF);
         assert_ne!(
-            &perturbed, embedded,
+            perturbed.as_slice(),
+            *embedded,
             "perturbed fixture must differ from runtime identity"
         );
     }

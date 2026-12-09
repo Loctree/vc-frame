@@ -526,6 +526,9 @@ pub trait Pane {
     fn get_selected_text(&self, _client_id: ClientId) -> Option<String> {
         None
     }
+    fn synchronized_render_deadline(&self) -> Option<Instant> {
+        None
+    }
     fn set_pane_default_colors(&mut self, _fg: Option<String>, _bg: Option<String>) {}
     fn get_pane_default_colors(&self) -> (Option<String>, Option<String>) {
         (None, None)
@@ -2387,10 +2390,12 @@ impl Tab {
         if let Some(c) = self.mode_info.borrow_mut().get_mut(&client_id) {
             c.change_to_default_mode()
         } // TODO: no races?
-        self.connected_clients.borrow_mut().remove(&client_id);
+        let was_connected = self.connected_clients.borrow_mut().remove(&client_id);
         self.mouse_help_text_visible.remove(&client_id);
         self.last_mouse_activity_time.remove(&client_id);
-        self.set_force_render();
+        if was_connected {
+            self.set_force_render();
+        }
     }
     pub fn drain_connected_clients(
         &mut self,

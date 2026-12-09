@@ -290,6 +290,11 @@ impl InputHandler {
                             reply_bytes,
                         });
                 },
+                (InputInstruction::HostTerminalClosed, _error_context) => {
+                    let action = self.options.on_force_close.unwrap_or_default().into();
+                    self.dispatch_action(action, None);
+                    self.should_exit = true;
+                },
                 (InputInstruction::Exit, _error_context) => {
                     self.should_exit = true;
                 },
