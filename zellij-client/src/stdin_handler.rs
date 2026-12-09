@@ -1,6 +1,6 @@
 use crate::InputInstruction;
-use crate::keyboard_parser::{KittyFeedRest, KittyKeyboardParser};
-use crate::os_input_output::ClientOsApi;
+use crate::keyboard_parser::{KittyKeyboardParser, KittyParseItem};
+use crate::os_input_output::{ClientOsApi, STDIN_EOF};
 use crate::stdin_ansi_parser::StdinAnsiParser;
 #[cfg(windows)]
 use crate::stdin_handler_windows::enable_vt_input;
@@ -136,39 +136,21 @@ pub(crate) fn stdin_loop(
                         let has_partial = parse_output.has_partial_state;
                         let residue = parse_output.residue;
                         if residue.is_empty() {
-                            // If all bytes were consumed by the host-reply
-                            // parser, nothing to feed to the keyboard
-                            // parser. But if the host-reply parser is
-                            // sitting on a buffered partial sequence
-                            // (e.g. a lone trailing ESC waiting to be
-                            // disambiguated), schedule a finalize tick
-                            // so the idle drain releases it as keyboard
-                            // residue when no follow-up arrives.
-                            if has_partial {
+                            if has_partial || kitty_parser.has_incomplete() {
                                 needs_finalization = true;
                             }
                             continue;
                         }
-                        current_buffer.append(&mut residue.clone());
 
-                        // first we try to parse with the KittyKeyboardParser
-                        // if we fail, we try to parse normally.
-                        // A coalesced read can carry several complete Kitty
-                        // sequences — each resolved key is sent with its own
-                        // raw bytes. Only the unconsumed tail (an Incomplete
-                        // prefix kept by the parser, or Passthrough bytes)
-                        // reaches the termwiz parser below.
-                        let mut fallback_bytes = residue;
-                        if !explicitly_disable_kitty_keyboard_protocol {
-                            let feed_result = kitty_parser.feed(&fallback_bytes);
-                            if !feed_result.keys.is_empty() {
-                                // The resolved keys own their bytes; the
-                                // stash only tracks the unresolved tail now.
-                                current_buffer =
-                                    fallback_bytes[feed_result.consumed_up_to..].to_vec();
-                                for (key_with_modifier, seq_bytes) in feed_result.keys {
-                                    // Receiver gone = session switch/teardown;
-                                    // this thread's work is over, not a panic.
+                        let items = if explicitly_disable_kitty_keyboard_protocol {
+                            vec![KittyParseItem::Passthrough(residue)]
+                        } else {
+                            kitty_parser.feed_ordered(&residue)
+                        };
+
+                        for item in items {
+                            match item {
+                                KittyParseItem::Key(key_with_modifier, seq_bytes) => {
                                     if send_input_instructions
                                         .send(InputInstruction::KeyWithModifierEvent(
                                             key_with_modifier,
@@ -180,56 +162,34 @@ pub(crate) fn stdin_loop(
                                         log::debug!("input receiver gone; stopping stdin handler");
                                         break 'stdin;
                                     }
-                                }
-                            }
-                            match feed_result.rest {
-                                KittyFeedRest::Consumed => {
-                                    continue;
                                 },
-                                KittyFeedRest::Incomplete | KittyFeedRest::Passthrough => {
-                                    fallback_bytes =
-                                        fallback_bytes[feed_result.consumed_up_to..].to_vec();
+                                KittyParseItem::Passthrough(bytes) => {
+                                    if !forward_passthrough_bytes(
+                                        &bytes,
+                                        true,
+                                        &mut input_parser,
+                                        &mut current_buffer,
+                                        &send_input_instructions,
+                                    ) {
+                                        log::debug!("input receiver gone; stopping stdin handler");
+                                        break 'stdin;
+                                    }
                                 },
                             }
                         }
 
-                        // Parse with maybe_more = true - complete events sent immediately
-                        //
-                        // Ambiguous events (if any) will be finalized later only if 50ms
-                        // passes with no new input
-                        let maybe_more = true;
-                        let mut events = vec![];
-                        input_parser.parse(
-                            &fallback_bytes,
-                            |input_event: InputEvent| {
-                                events.push(input_event);
-                            },
-                            maybe_more,
-                        );
-
-                        // Residue contains no OSC or whitelisted CSI
-                        // reports — `StdinAnsiParser::feed` strips both
-                        // before the keyboard parser sees the bytes.
-                        // Every termwiz event is a key/mouse/paste/etc.
-                        for input_event in events.into_iter() {
-                            // Receiver gone = session switch/teardown; this
-                            // thread's work is over, not a panic.
-                            if send_input_instructions
-                                .send(InputInstruction::KeyEvent(
-                                    input_event,
-                                    std::mem::take(&mut current_buffer),
-                                ))
-                                .is_err()
-                            {
-                                log::debug!("input receiver gone; stopping stdin handler");
-                                break 'stdin;
-                            }
-                        }
-
-                        needs_finalization = true;
+                        needs_finalization = has_partial
+                            || kitty_parser.has_incomplete()
+                            || input_parser.buffered_len() > 0
+                            || !current_buffer.is_empty();
                     },
                     Err(e) => {
-                        if e == "Session ended" {
+                        if e == STDIN_EOF {
+                            log::info!("STDIN reached EOF, the host terminal is gone");
+                            let _ =
+                                send_input_instructions.send(InputInstruction::HostTerminalClosed);
+                            break;
+                        } else if e == "Session ended" {
                             log::debug!("Switched sessions, signing this thread off...");
                         } else {
                             log::error!("Failed to read from STDIN: {}", e);
@@ -241,9 +201,11 @@ pub(crate) fn stdin_loop(
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 finalize_events(
+                    &mut kitty_parser,
+                    explicitly_disable_kitty_keyboard_protocol,
                     &mut input_parser,
                     &mut current_buffer,
-                    send_input_instructions.clone(),
+                    &send_input_instructions,
                     &stdin_ansi_parser,
                 );
                 needs_finalization = false;
@@ -257,40 +219,94 @@ pub(crate) fn stdin_loop(
     }
 }
 
-fn finalize_events(
+/// Reconcile the raw-byte mirror buffer with `InputParser`'s still-buffered
+/// unparsed tail. Bracketed paste markers (`\x1b[200~`) and parked `ESC`
+/// prefixes are consumed silently by `InputParser` without emitting an event,
+/// so trimming `current_buffer` from the front prevents stale marker bytes from
+/// polluting subsequent keystrokes (#5446).
+fn realign_current_buffer(current_buffer: &mut Vec<u8>, input_parser: &InputParser) {
+    let buffered = input_parser.buffered_len();
+    if current_buffer.len() > buffered {
+        let stale = current_buffer.len() - buffered;
+        current_buffer.drain(..stale);
+    }
+}
+
+fn forward_passthrough_bytes(
+    bytes: &[u8],
+    maybe_more: bool,
     input_parser: &mut InputParser,
     current_buffer: &mut Vec<u8>,
-    send_input_instructions: SenderWithContext<InputInstruction>,
+    send_input_instructions: &SenderWithContext<InputInstruction>,
+) -> bool {
+    if !bytes.is_empty() {
+        current_buffer.extend_from_slice(bytes);
+    }
+    let mut events: Vec<(InputEvent, usize)> = Vec::new();
+    input_parser.parse_with_consumed(
+        bytes,
+        |input_event: InputEvent, consumed: usize| {
+            events.push((input_event, consumed));
+        },
+        maybe_more,
+    );
+    for (input_event, consumed) in events {
+        let take = consumed.min(current_buffer.len());
+        let raw_bytes: Vec<u8> = current_buffer.drain(..take).collect();
+        if send_input_instructions
+            .send(InputInstruction::KeyEvent(input_event, raw_bytes))
+            .is_err()
+        {
+            return false;
+        }
+    }
+    realign_current_buffer(current_buffer, input_parser);
+    true
+}
+
+fn finalize_events(
+    kitty_parser: &mut KittyKeyboardParser,
+    explicitly_disable_kitty_keyboard_protocol: bool,
+    input_parser: &mut InputParser,
+    current_buffer: &mut Vec<u8>,
+    send_input_instructions: &SenderWithContext<InputInstruction>,
     stdin_ansi_parser: &Arc<Mutex<StdinAnsiParser>>,
 ) {
-    // Drain any speculatively-buffered partial host-reply bytes (a
-    // lone trailing ESC, or an unterminated OSC/CSI prefix whose
-    // follow-up never arrived). They become keyboard residue — same
-    // path real keypress bytes take. Without this drain, a real Esc
-    // press whose byte was parked under partial_osc would be lost.
+    // Drain any speculatively-buffered partial host-reply bytes (a lone
+    // trailing ESC, or an unterminated OSC/CSI prefix whose follow-up never
+    // arrived), plus any stashed incomplete Kitty prefix.
     let drained = stdin_ansi_parser.lock().unwrap().finalize();
+    let mut passthrough = Vec::new();
     if !drained.is_empty() {
-        current_buffer.extend_from_slice(&drained);
+        if explicitly_disable_kitty_keyboard_protocol {
+            passthrough.extend_from_slice(&drained);
+        } else {
+            for item in kitty_parser.feed_ordered(&drained) {
+                match item {
+                    KittyParseItem::Key(k, seq) => {
+                        if send_input_instructions
+                            .send(InputInstruction::KeyWithModifierEvent(k, seq, true))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    },
+                    KittyParseItem::Passthrough(bytes) => passthrough.extend_from_slice(&bytes),
+                }
+            }
+        }
     }
-
-    let mut events = vec![];
-    input_parser.parse(
-        &drained,
-        |input_event: InputEvent| {
-            events.push(input_event);
-        },
+    let kitty_tail = kitty_parser.flush_incomplete();
+    if !kitty_tail.is_empty() {
+        passthrough.extend_from_slice(&kitty_tail);
+    }
+    let _ = forward_passthrough_bytes(
+        &passthrough,
         false,
+        input_parser,
+        current_buffer,
+        send_input_instructions,
     );
-    // Residue contains no OSC or whitelisted CSI reports — every
-    // termwiz event drained on idle is a key/mouse/paste/etc.
-    for input_event in events {
-        send_input_instructions
-            .send(InputInstruction::KeyEvent(
-                input_event,
-                std::mem::take(current_buffer),
-            ))
-            .unwrap();
-    }
 }
 
 /// Build the fire-and-forget host-query batch sent at client startup.
@@ -307,7 +323,11 @@ fn build_startup_query_string() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::build_startup_query_string;
+    use super::{
+        InputEvent, InputInstruction, InputParser, KittyKeyboardParser, KittyParseItem,
+        build_startup_query_string, forward_passthrough_bytes, realign_current_buffer,
+    };
+    use zellij_utils::channels::SenderWithContext;
 
     #[test]
     fn startup_host_query_does_not_sweep_palette_registers() {
@@ -316,6 +336,132 @@ mod tests {
         assert!(
             !query.contains("\u{1b}]4;"),
             "startup query must not ask the host for all OSC 4 palette registers"
+        );
+    }
+
+    #[test]
+    fn realign_after_lone_paste_start_empties_the_buffer() {
+        let mut parser = InputParser::new();
+        parser.parse_with_consumed(b"\x1b[200~", |_, _| {}, true);
+        let mut current_buffer = b"\x1b[200~".to_vec();
+        realign_current_buffer(&mut current_buffer, &parser);
+        assert!(current_buffer.is_empty());
+    }
+
+    #[test]
+    fn realign_drops_stale_bytes_from_front_and_keeps_pending_tail() {
+        let mut parser = InputParser::new();
+        parser.parse_with_consumed(b"\x1b[200~hel", |_, _| {}, true);
+        let mut current_buffer = b"\x1b[200~hel".to_vec();
+        realign_current_buffer(&mut current_buffer, &parser);
+        assert_eq!(current_buffer, b"hel");
+    }
+
+    #[test]
+    fn coalesced_sgr_mouse_and_polish_typing_preserve_every_keystroke_raw_bytes() {
+        let (tx, rx) = zellij_utils::channels::bounded(64);
+        let sender = SenderWithContext::new(tx);
+        let mut kitty = KittyKeyboardParser::new();
+        let mut input_parser = InputParser::new();
+        let mut current_buffer = Vec::new();
+
+        // Simulate SGR mouse move split across two reads while typing "dokładnie"
+        let chunk1 = b"\x1b[<35;120";
+        let chunk2 = ";45Mdokładnie".as_bytes();
+        for chunk in [chunk1.as_slice(), chunk2] {
+            for item in kitty.feed_ordered(chunk) {
+                match item {
+                    KittyParseItem::Key(k, seq) => {
+                        sender
+                            .send(InputInstruction::KeyWithModifierEvent(k, seq, true))
+                            .unwrap();
+                    },
+                    KittyParseItem::Passthrough(bytes) => {
+                        assert!(forward_passthrough_bytes(
+                            &bytes,
+                            true,
+                            &mut input_parser,
+                            &mut current_buffer,
+                            &sender,
+                        ));
+                    },
+                }
+            }
+        }
+
+        let mut key_bytes = Vec::new();
+        let mut saw_mouse = false;
+        while let Ok((inst, _ctx)) = rx.try_recv() {
+            if let InputInstruction::KeyEvent(ev, raw) = inst {
+                match ev {
+                    InputEvent::Mouse(_) => saw_mouse = true,
+                    InputEvent::Key(_) => {
+                        assert!(
+                            !raw.is_empty(),
+                            "every key event must retain its own raw bytes"
+                        );
+                        key_bytes.extend_from_slice(&raw);
+                    },
+                    _ => {},
+                }
+            }
+        }
+        assert!(saw_mouse, "expected SGR mouse event");
+        assert_eq!(std::str::from_utf8(&key_bytes).unwrap(), "dokładnie");
+    }
+
+    #[test]
+    fn split_kitty_key_never_poisons_subsequent_plain_typing_or_paste() {
+        let mut kitty = KittyKeyboardParser::new();
+        let mut input_parser = InputParser::new();
+        let mut current_buffer = Vec::new();
+        let (tx, rx) = zellij_utils::channels::bounded(64);
+        let sender = SenderWithContext::new(tx);
+
+        // Chunk 1: half of Kitty Cmd+Left (`\x1b[1;9`)
+        assert!(kitty.feed_ordered(b"\x1b[1;9").is_empty());
+        assert_eq!(input_parser.buffered_len(), 0);
+
+        // Chunk 2: rest of Cmd+Left (`D`) + bracketed paste `/Users/polyversai` + typing `x`
+        let chunk2 = b"D\x1b[200~/Users/polyversai\x1b[201~x";
+        for item in kitty.feed_ordered(chunk2) {
+            match item {
+                KittyParseItem::Key(k, seq) => {
+                    sender
+                        .send(InputInstruction::KeyWithModifierEvent(k, seq, true))
+                        .unwrap();
+                },
+                KittyParseItem::Passthrough(bytes) => {
+                    assert!(forward_passthrough_bytes(
+                        &bytes,
+                        true,
+                        &mut input_parser,
+                        &mut current_buffer,
+                        &sender,
+                    ));
+                },
+            }
+        }
+
+        let mut items = Vec::new();
+        while let Ok((inst, _ctx)) = rx.try_recv() {
+            items.push(inst);
+        }
+        assert_eq!(
+            items.len(),
+            3,
+            "expected Kitty key + Paste + Key('x'), got {:?}",
+            items
+        );
+        assert!(matches!(
+            items[0],
+            InputInstruction::KeyWithModifierEvent(_, _, true)
+        ));
+        assert!(
+            matches!(items[1], InputInstruction::KeyEvent(InputEvent::Paste(ref s), _) if s == "/Users/polyversai")
+        );
+        assert!(
+            matches!(&items[2], InputInstruction::KeyEvent(InputEvent::Key(_), raw) if raw == b"x")
         );
     }
 }
