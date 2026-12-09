@@ -97,10 +97,11 @@ pub fn serialize_session_layout(
     let mut pane_contents = BTreeMap::new();
     let mut layout_node = KdlNode::new("layout");
     let mut layout_node_children = KdlDocument::new();
-    if let Some(global_cwd) = serialize_global_cwd(&global_layout_manifest.global_cwd) {
-        layout_node_children.nodes_mut().push(global_cwd);
-    }
-    match serialize_multiple_tabs(global_layout_manifest.tabs, &mut pane_contents) {
+    match serialize_multiple_tabs(
+        global_layout_manifest.tabs,
+        &global_layout_manifest.global_cwd,
+        &mut pane_contents,
+    ) {
         Ok(mut serialized_tabs) => {
             layout_node_children
                 .nodes_mut()
@@ -141,6 +142,7 @@ fn serialize_tab(
     tab_instance_id: String,
     is_focused: bool,
     hide_floating_panes: bool,
+    cwd: &Option<PathBuf>,
     tiled_panes: &[PaneLayoutManifest],
     floating_panes: &[PaneLayoutManifest],
     pane_contents: &mut BTreeMap<String, String>,
@@ -165,6 +167,12 @@ fn serialize_tab(
             serialized_tab
                 .entries_mut()
                 .push(KdlEntry::new_prop("name", tab_name));
+            if let Some(cwd) = cwd {
+                serialized_tab.entries_mut().push(KdlEntry::new_prop(
+                    "cwd",
+                    cwd.display().to_string().replace('$', "$$"),
+                ));
+            }
             if !tab_instance_id.is_empty() {
                 serialized_tab
                     .entries_mut()
@@ -634,14 +642,6 @@ fn serialize_start_suspended(command: &Option<String>, pane_node_children: &mut 
     }
 }
 
-fn serialize_global_cwd(global_cwd: &Option<PathBuf>) -> Option<KdlNode> {
-    global_cwd.as_ref().map(|cwd| {
-        let mut node = KdlNode::new("cwd");
-        node.push(cwd.display().to_string());
-        node
-    })
-}
-
 fn serialize_new_tab_template(
     new_tab_template: Option<(TiledPaneLayout, Vec<FloatingPaneLayout>)>,
     pane_contents: &mut BTreeMap<String, String>,
@@ -773,6 +773,7 @@ fn serialize_swap_floating_layouts(
 
 fn serialize_multiple_tabs(
     tabs: Vec<(String, TabLayoutManifest)>,
+    cwd: &Option<PathBuf>,
     pane_contents: &mut BTreeMap<String, String>,
 ) -> Result<Vec<KdlNode>, &'static str> {
     // A durable resurrection checkpoint must represent every captured tab.
@@ -788,6 +789,7 @@ fn serialize_multiple_tabs(
             tab_layout_manifest.tab_instance_id,
             tab_layout_manifest.is_focused,
             hide_floating_panes,
+            cwd,
             &tiled_panes,
             &floating_panes,
             pane_contents,
@@ -1707,6 +1709,7 @@ mod tests {
     fn global_cwd() {
         let global_layout_manifest = GlobalLayoutManifest {
             global_cwd: Some(PathBuf::from("/path/to/m\"y/global cwd")),
+            tabs: vec![("tab".to_owned(), TabLayoutManifest::default())],
             ..Default::default()
         };
         let kdl = serialize_session_layout(global_layout_manifest).unwrap();

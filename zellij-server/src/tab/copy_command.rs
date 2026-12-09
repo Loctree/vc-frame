@@ -1,15 +1,8 @@
 use std::io::prelude::*;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
-
-/// Cold clipboard helpers (notably hosted-Windows `powershell.exe`) can take
-/// several seconds just to start. One second was enough to kill the writer
-/// before it ever flushed, which made `CopyPaneScrollback` look like a missing
-/// file instead of a slow child. Twenty seconds still bounds hang risk without
-/// losing large scrollbacks on cold hosted runners.
-const COPY_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn is_utf8_locale(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
@@ -77,35 +70,21 @@ impl CopyCommand {
                 .with_context(|| format!("couldn't write to {} stdin", self.command))?;
         }
 
-        std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-
-            loop {
-                match process.try_wait() {
-                    Ok(Some(_)) => {
-                        return; // Process finished normally
-                    },
-                    Ok(None) => {
-                        if start.elapsed() > COPY_COMMAND_TIMEOUT {
-                            let _ = process.kill();
-                            log::error!(
-                                "Copy operation timed out after {} seconds",
-                                COPY_COMMAND_TIMEOUT.as_secs()
-                            );
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    },
-                    Err(e) => {
-                        log::error!("Clipboard failure: {}", e);
-                        return;
-                    },
-                }
-            }
-        });
+        reap(process);
 
         Ok(())
     }
+}
+
+/// Wait for the copy command's process in the background so it never lingers as
+/// a zombie once it exits, without killing X11/Wayland clipboard helpers
+/// (`xsel`, `xclip`, `wl-copy`) that stay alive while they own the selection.
+fn reap(mut process: Child) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        if let Err(e) = process.wait() {
+            log::error!("Clipboard failure: {}", e);
+        }
+    })
 }
 
 #[cfg(test)]
