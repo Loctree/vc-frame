@@ -202,6 +202,7 @@ impl InputHandler {
                             let mouse_event = from_termwiz(&mut self.mouse_old_event, mouse_event);
                             self.handle_mouse_event(&mouse_event);
                         },
+                        InputEvent::FocusGained | InputEvent::FocusLost => {},
                         InputEvent::Paste(pasted_text) => {
                             if self.mode == InputMode::Normal || self.mode == InputMode::Locked {
                                 self.dispatch_action(
@@ -289,6 +290,11 @@ impl InputHandler {
                             token,
                             reply_bytes,
                         });
+                },
+                (InputInstruction::HostTerminalClosed, _error_context) => {
+                    let action = self.options.on_force_close.unwrap_or_default().into();
+                    self.dispatch_action(action, None);
+                    self.should_exit = true;
                 },
                 (InputInstruction::Exit, _error_context) => {
                     self.should_exit = true;

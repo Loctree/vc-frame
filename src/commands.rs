@@ -874,16 +874,16 @@ fn start_client_with_initial_tab(opts: CliArgs, initial_tab: Option<usize>) {
                         .as_ref()
                         .and_then(|s| session_exists(s).ok())
                         .unwrap_or(false);
-                    let resurrection_layout =
-                        session_name
-                            .as_ref()
-                            .and_then(|s| match resurrection_layout(s) {
-                                Ok(layout) => layout,
-                                Err(e) => {
-                                    eprintln!("{}", e);
-                                    process::exit(2);
-                                },
-                            });
+                    let resurrection_layout = session_name
+                        .as_ref()
+                        .filter(|_| !session_exists)
+                        .and_then(|s| match resurrection_layout(s) {
+                            Ok(layout) => layout,
+                            Err(e) => {
+                                eprintln!("{}", e);
+                                process::exit(2);
+                            },
+                        });
                     if (create || should_create_detached)
                         && !session_exists
                         && resurrection_layout.is_none()

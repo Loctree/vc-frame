@@ -1346,6 +1346,9 @@ impl FloatingPanes {
         self.pane_being_moved_with_mouse = None;
         never_moved
     }
+    pub fn forget_pane_being_moved_with_mouse(&mut self) {
+        self.pane_being_moved_with_mouse = None;
+    }
     pub fn get_active_pane_id(&self, client_id: ClientId) -> Option<PaneId> {
         self.active_panes.get(&client_id).copied()
     }

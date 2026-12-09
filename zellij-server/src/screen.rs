@@ -2085,6 +2085,7 @@ pub(crate) struct Screen {
     /// shared by every attached client — there is one canvas, so there is one
     /// theme. Cleared only by a server restart.
     theme_mode_pinned: bool,
+    last_forwarded_osc7: HashMap<ClientId, Option<String>>,
 }
 
 struct PreparedApplyLayout {
@@ -3885,6 +3886,7 @@ impl Screen {
             host_theme_dark_styling: None,
             host_theme_light_styling: None,
             theme_mode_pinned: false,
+            last_forwarded_osc7: HashMap::new(),
         }
     }
 
@@ -6171,17 +6173,35 @@ impl Screen {
     }
 
     pub fn update_pixel_dimensions(&mut self, pixel_dimensions: PixelDimensions) {
+        let previous_cell_size = *self.character_cell_size.borrow();
         self.pixel_dimensions.merge(pixel_dimensions);
         if let Some(character_cell_size) = self.pixel_dimensions.character_cell_size {
-            *self.character_cell_size.borrow_mut() = Some(character_cell_size);
-        } else if let Some(text_area_size) = self.pixel_dimensions.text_area_size {
+            if character_cell_size.height > 0 && character_cell_size.width > 0 {
+                *self.character_cell_size.borrow_mut() = Some(character_cell_size);
+            }
+        } else if let Some(text_area_size) = self.pixel_dimensions.text_area_size
+            && self.size.rows > 0
+            && self.size.cols > 0
+        {
             let character_cell_size_height = text_area_size.height / self.size.rows;
             let character_cell_size_width = text_area_size.width / self.size.cols;
-            let character_cell_size = SizeInPixels {
-                height: character_cell_size_height,
-                width: character_cell_size_width,
-            };
-            *self.character_cell_size.borrow_mut() = Some(character_cell_size);
+            if character_cell_size_height > 0 && character_cell_size_width > 0 {
+                let character_cell_size = SizeInPixels {
+                    height: character_cell_size_height,
+                    width: character_cell_size_width,
+                };
+                *self.character_cell_size.borrow_mut() = Some(character_cell_size);
+            }
+        }
+        let updated_cell_size = *self.character_cell_size.borrow();
+        if updated_cell_size.is_some() && updated_cell_size != previous_cell_size {
+            for tab in self.tabs.values_mut() {
+                let _ = tab.refresh_terminal_pixel_sizes();
+            }
+            let _ = self
+                .bus
+                .senders
+                .send_to_pty_writer(PtyWriteInstruction::ApplyCachedResizes);
         }
     }
 
@@ -6456,6 +6476,7 @@ impl Screen {
             HostQuery::CharacterCellPixelSize => self
                 .pixel_dimensions
                 .character_cell_size
+                .or_else(|| *self.character_cell_size.borrow())
                 .map(|dims| format!("\x1b[6;{};{}t", dims.height, dims.width).into_bytes())
                 .unwrap_or_default(),
             HostQuery::DefaultForeground { terminator }
@@ -6668,6 +6689,13 @@ impl Screen {
                 }
             }
 
+            if let Some(deadline) = output.synchronized_render_deadline {
+                let _ = self
+                    .bus
+                    .senders
+                    .send_to_background_jobs(BackgroundJob::RenderToClientsAt(deadline));
+            }
+
             let pane_render_report = output.drain_pane_render_report();
 
             // Subscriber delivery — gated behind is_empty() for zero overhead
@@ -6737,7 +6765,34 @@ impl Screen {
                 );
             }
 
-            if non_watcher_output_was_dirty || has_bell {
+            let mut has_osc7_update = false;
+            for (&client_id, &tab_index) in &self.active_tab_ids {
+                if self.watcher_clients.contains_key(&client_id) {
+                    continue;
+                }
+                if let Some(tab) = self.tabs.get(&tab_index) {
+                    let current_osc7 = tab
+                        .get_active_pane(client_id)
+                        .and_then(|pane| pane.osc7_payload());
+                    let last = self
+                        .last_forwarded_osc7
+                        .get(&client_id)
+                        .and_then(|s| s.as_deref());
+                    if current_osc7 != last {
+                        if let Some(uri) = current_osc7 {
+                            output.add_post_vte_instruction_to_client(
+                                client_id,
+                                &format!("\x1b]7;{}\x1b\\", uri),
+                            );
+                            has_osc7_update = true;
+                        }
+                        self.last_forwarded_osc7
+                            .insert(client_id, current_osc7.map(|s| s.to_owned()));
+                    }
+                }
+            }
+
+            if non_watcher_output_was_dirty || has_bell || has_osc7_update {
                 let serialized_output = output.serialize().context(err_context)?;
                 let _ = self
                     .bus
@@ -6796,6 +6851,13 @@ impl Screen {
                 }
                 tab.render(&mut watcher_output, Some(followed_client_id))
                     .context(err_context)?;
+            }
+
+            if let Some(deadline) = watcher_output.synchronized_render_deadline {
+                let _ = self
+                    .bus
+                    .senders
+                    .send_to_background_jobs(BackgroundJob::RenderToClientsAt(deadline));
             }
 
             // Send the rendered output to all watcher clients
@@ -7714,6 +7776,7 @@ impl Screen {
             Ordering::Relaxed,
         );
         self.pane_render_subscribers.remove(&client_id);
+        self.last_forwarded_osc7.remove(&client_id);
         if !was_interactive && previously_active_tab_id.is_none() {
             // Transient CLI / pipe clients never AddClient. Retiring chrome,
             // walking every tab, and broadcasting PaneUpdate/TabUpdate/

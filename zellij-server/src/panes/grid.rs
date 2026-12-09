@@ -668,6 +668,7 @@ pub struct Grid {
     pub search_results: SearchResult,
     pub pending_clipboard_update: Option<String>,
     pub pending_osc7_cwd: Option<std::path::PathBuf>,
+    pub osc7_payload: Option<String>,
     /// Pending desktop notifications: (payload, terminator)
     /// Payload is the semicolon-joined params after "99", terminator is "\x07" or "\x1b\\"
     pub pending_desktop_notifications: Vec<(String, String)>,
@@ -1035,6 +1036,7 @@ impl Grid {
             sixel_grid,
             pending_clipboard_update: None,
             pending_osc7_cwd: None,
+            osc7_payload: None,
             pending_desktop_notifications: Vec::new(),
             ui_component_bytes: None,
             style,
@@ -1054,6 +1056,10 @@ impl Grid {
             hover_position: None,
             cached_hover_tooltip: None,
         }
+    }
+    /// Returns the last sanitized OSC 7 working directory URI reported by the child process.
+    pub fn osc7_payload(&self) -> Option<&str> {
+        self.osc7_payload.as_deref()
     }
     pub fn render_full_viewport(&mut self) {
         self.output_buffer.update_all_lines();
@@ -1310,10 +1316,17 @@ impl Grid {
             return;
         }
         if self.alternate_screen_state.is_some() {
-            // in alternate screen we do nothing but log the new size, the program in the terminal
-            // is in control now...
+            // In alternate screen the running application owns viewport reflow,
+            // but tabstops, cursor bounds, and pixel geometry must still match
+            // the resized viewport so HT/CBT do not jump to stale columns.
+            if new_columns != self.width {
+                self.horizontal_tabstops = create_horizontal_tabstops(new_columns);
+            }
             self.height = new_rows;
             self.width = new_columns;
+            self.cursor.x = self.cursor.x.min(new_columns.saturating_sub(1));
+            self.cursor.y = self.cursor.y.min(new_rows.saturating_sub(1));
+            self.sixel_grid.character_cell_size_possibly_changed();
             self.set_scroll_region_to_viewport_size();
             self.output_buffer.update_all_lines();
             return;
@@ -1621,9 +1634,8 @@ impl Grid {
     ) -> Result<Option<RenderOutput>> {
         if self.lock_renders {
             if self
-                .lock_renders_since
-                .map(|since| since.elapsed() >= MAX_SYNC_RENDER_LOCK_DURATION)
-                .unwrap_or(false)
+                .synchronized_render_deadline()
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
                 self.lock_renders = false;
                 self.lock_renders_since = None;
@@ -1879,47 +1891,12 @@ impl Grid {
             &mut self.link_handler.borrow_mut(),
         );
         if self.cursor.y == scroll_region_bottom {
-            // end of scroll region
-            // when we have a scroll region set and we're at its bottom
-            // we need to delete its first line, thus shifting all lines in it upwards
-            // then we add an empty line at its end which will be filled by the application
-            // controlling the scroll region (presumably filled by whatever comes next in the
-            // scroll buffer, but that's not something we control)
             if scroll_region_top >= self.viewport.len() {
-                // the state is corrupted
                 return;
             }
             let scroll_bg = self.cursor.pending_styles.background;
-            if scroll_region_bottom == self.height.saturating_sub(1) && scroll_region_top == 0 {
-                if self.alternate_screen_state.is_none() {
-                    self.transfer_rows_to_lines_above(1);
-                } else if !self.viewport.is_empty() {
-                    self.viewport.pop_front();
-                }
-
-                self.viewport
-                    .push_back(Row::new().canonical().with_bg_color(scroll_bg));
-                self.selection.move_up(1);
-            } else {
-                if scroll_region_top == 0
-                    && self.alternate_screen_state.is_none()
-                    && !self.viewport.is_empty()
-                {
-                    // Partial scroll region starting at top: preserve
-                    // scrolled-off lines in scrollback
-                    self.transfer_rows_to_lines_above(1);
-                    self.selection.move_up(1);
-                } else if scroll_region_top < self.viewport.len() {
-                    self.viewport.remove(scroll_region_top);
-                }
-                let new_row = Row::new().canonical().with_bg_color(scroll_bg);
-                if self.viewport.len() >= scroll_region_bottom {
-                    self.viewport.insert(scroll_region_bottom, new_row);
-                } else {
-                    self.viewport.push_back(new_row);
-                }
-            }
-            self.output_buffer.update_all_lines(); // TODO: only update scroll region lines
+            let new_row = Row::new().canonical().with_bg_color(scroll_bg);
+            self.scroll_region_up_at_bottom(new_row, false);
             return;
         }
         if self.viewport.len() <= self.cursor.y + 1 {
@@ -1991,8 +1968,9 @@ impl Grid {
                 for _ in self.viewport.len()..self.cursor.y {
                     self.viewport.push_back(Row::new().canonical());
                 }
-                self.viewport
-                    .push_back(Row::new().with_character(terminal_character).canonical());
+                let mut new_row = Row::new().canonical();
+                new_row.add_character_at(terminal_character, self.cursor.x);
+                self.viewport.push_back(new_row);
                 self.output_buffer.update_line(self.cursor.y);
             },
         }
@@ -2086,19 +2064,57 @@ impl Grid {
         }
         self.output_buffer.update_all_lines();
     }
-    fn line_wrap(&mut self) {
-        self.cursor.x = 0;
-        if self.cursor.y == self.height.saturating_sub(1) {
+    fn scroll_region_up_at_bottom(&mut self, new_row: Row, offset_hyperlinks: bool) {
+        let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        if scroll_region_bottom == self.height.saturating_sub(1) && scroll_region_top == 0 {
             if self.alternate_screen_state.is_none() {
                 self.transfer_rows_to_lines_above(1);
-                self.hyperlink_tracker.offset_cursor_lines(1);
+                if offset_hyperlinks {
+                    self.hyperlink_tracker.offset_cursor_lines(1);
+                }
             } else if !self.viewport.is_empty() {
                 self.viewport.pop_front();
             }
-            let wrapped_row = Row::new();
-            self.viewport.push_back(wrapped_row);
+            self.viewport.push_back(new_row);
             self.selection.move_up(1);
-            self.output_buffer.update_all_lines();
+        } else {
+            if scroll_region_top == 0
+                && self.alternate_screen_state.is_none()
+                && !self.viewport.is_empty()
+            {
+                self.transfer_rows_to_lines_above(1);
+                self.selection.move_up(1);
+                if offset_hyperlinks {
+                    self.hyperlink_tracker.offset_cursor_lines(1);
+                }
+            } else if scroll_region_top < self.viewport.len() {
+                self.viewport.remove(scroll_region_top);
+                if offset_hyperlinks {
+                    self.hyperlink_tracker.offset_cursor_lines_in_range(
+                        scroll_region_top as isize,
+                        scroll_region_bottom as isize,
+                        1,
+                    );
+                }
+            }
+            if self.viewport.len() >= scroll_region_bottom {
+                self.viewport.insert(scroll_region_bottom, new_row);
+            } else {
+                self.viewport.push_back(new_row);
+            }
+        }
+        self.output_buffer.update_all_lines();
+    }
+    fn line_wrap(&mut self) {
+        self.cursor.x = 0;
+        let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
+        if self.cursor.y == scroll_region_bottom {
+            if scroll_region_top >= self.viewport.len() {
+                return;
+            }
+            self.scroll_region_up_at_bottom(Row::new(), true);
+        } else if self.cursor.y == self.height.saturating_sub(1) {
+            self.output_buffer.update_line(self.cursor.y);
         } else {
             self.cursor.y += 1;
             if self.viewport.len() <= self.cursor.y {
@@ -2147,7 +2163,7 @@ impl Grid {
     }
     pub fn move_cursor_to(&mut self, x: usize, y: usize, pad_character: TerminalCharacter) {
         let (scroll_region_top, scroll_region_bottom) = self.scroll_region;
-        self.cursor.x = std::cmp::min(self.width - 1, x);
+        self.cursor.x = std::cmp::min(self.width.saturating_sub(1), x);
         let y_offset = if self.erasure_mode {
             scroll_region_top
         } else {
@@ -2298,12 +2314,13 @@ impl Grid {
     }
     pub fn move_cursor_to_line(&mut self, line: usize, pad_character: TerminalCharacter) {
         self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
-        self.cursor.y = std::cmp::min(self.height - 1, line);
+        self.cursor.y = std::cmp::min(self.height.saturating_sub(1), line);
         self.pad_lines_until(self.cursor.y, pad_character);
         let pad_character = EMPTY_TERMINAL_CHARACTER;
         self.pad_current_line_until(self.cursor.x, pad_character);
     }
     pub fn replace_with_empty_chars(&mut self, count: usize, empty_char_style: RcCharacterStyles) {
+        self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
         let mut empty_character = EMPTY_TERMINAL_CHARACTER;
         empty_character.styles = empty_char_style;
         let pad_until = std::cmp::min(self.width, self.cursor.x + count);
@@ -2316,6 +2333,7 @@ impl Grid {
         }
     }
     fn erase_characters(&mut self, count: usize, empty_char_style: RcCharacterStyles) {
+        self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
         let mut empty_character = EMPTY_TERMINAL_CHARACTER;
         empty_character.styles = empty_char_style;
         if let Some(current_row) = self.viewport.get_mut(self.cursor.y) {
@@ -2324,7 +2342,7 @@ impl Grid {
                 let padding_count = self.width - current_row.width_cached();
                 let mut columns_padding =
                     VecDeque::from(vec![EMPTY_TERMINAL_CHARACTER; padding_count]);
-                current_row.columns.append(&mut columns_padding);
+                current_row.append(&mut columns_padding);
             }
             for _ in 0..count {
                 let deleted_character = current_row.delete_and_return_character(self.cursor.x);
@@ -2356,6 +2374,7 @@ impl Grid {
         self.cursor_key_mode = false;
         self.clear_viewport_before_rendering = true;
         self.cursor = Cursor::new(0, 0, self.styled_underlines);
+        self.horizontal_tabstops = create_horizontal_tabstops(self.width);
         self.saved_cursor_position = None;
         self.active_charset = Default::default();
         self.erasure_mode = false;
@@ -2377,6 +2396,7 @@ impl Grid {
         self.set_scroll_region_to_viewport_size();
         self.pane_default_fg = None;
         self.pane_default_bg = None;
+        self.osc7_payload = None;
         if let Some(images_to_reap) = self.sixel_grid.clear() {
             self.sixel_grid.reap_images(images_to_reap);
         }
@@ -3381,6 +3401,14 @@ impl Grid {
             format!("\u{1b}[?997;{}n", code).into_bytes(),
         ));
     }
+    pub(crate) fn synchronized_render_deadline(&self) -> Option<std::time::Instant> {
+        if self.lock_renders {
+            self.lock_renders_since
+                .map(|since| since + MAX_SYNC_RENDER_LOCK_DURATION)
+        } else {
+            None
+        }
+    }
     pub fn lock_renders(&mut self) {
         self.lock_renders = true;
         self.lock_renders_since = Some(std::time::Instant::now());
@@ -3647,6 +3675,16 @@ impl Perform for Grid {
                     && let Some(path) = parse_osc7_path(raw)
                 {
                     self.pending_osc7_cwd = Some(path);
+                }
+                if params.len() >= 2 {
+                    let segments: Option<Vec<&str>> =
+                        params[1..].iter().map(|x| str::from_utf8(x).ok()).collect();
+                    if let Some(segments) = segments {
+                        let uri = segments.join(";");
+                        if !uri.is_empty() && !uri.chars().any(|c| c.is_control()) {
+                            self.osc7_payload = Some(uri);
+                        }
+                    }
                 }
             },
 
@@ -4245,7 +4283,8 @@ impl Perform for Grid {
                     }
                 }
             }
-        } else if c == 'r' {
+        } else if c == 'r' && intermediates.is_empty() {
+            // DECSTBM. Ignore XTRESTORE (`CSI ? Pm r`) and DECCARA (`CSI ... $ r`).
             if params.len() > 1 {
                 let top = next_param_or(1).saturating_sub(1);
                 let bottom = params_iter
@@ -4350,7 +4389,8 @@ impl Perform for Grid {
                 let count = next_param_or(1);
                 self.rotate_scroll_region_down(count);
             }
-        } else if c == 's' {
+        } else if c == 's' && intermediates.is_empty() {
+            // SCOSC. Ignore XTSAVE (`CSI ? Pm s`) so saved cursor is not clobbered.
             self.save_cursor_position();
         } else if c == 'u' && intermediates == [b'>'] {
             // Zellij only supports the first "progressive enhancement" layer of the kitty keyboard
@@ -4386,6 +4426,7 @@ impl Perform for Grid {
         } else if c == 'u' {
             self.restore_cursor_position();
         } else if c == '@' {
+            self.cursor.x = self.cursor.x.min(self.width.saturating_sub(1));
             let count = next_param_or(1);
             for _ in 0..count {
                 let mut pad_character = EMPTY_TERMINAL_CHARACTER;
@@ -4436,6 +4477,11 @@ impl Perform for Grid {
                 let xtversion = format!("\u{1b}P>|Zellij({})\u{1b}\\", version);
                 self.pending_pty_replies
                     .push_back(PendingPtyReply::Bytes(xtversion.as_bytes().to_vec()));
+            }
+        } else if c == 'W' && intermediates == [b'?'] {
+            // DECST8C (CSI ? 5 W) — Reset horizontal tab stops to every 8 columns.
+            if next_param_or(0) == 5 {
+                self.horizontal_tabstops = create_horizontal_tabstops(self.width);
             }
         } else if c == 'Z' {
             for _ in 0..next_param_or(1) {
@@ -4799,6 +4845,80 @@ mod osc7_parser_tests {
     #[test]
     fn osc7_parser_rejects_truncated_percent_escape() {
         assert_eq!(parse_osc7_path(b"file://host/foo%2"), None);
+    }
+
+    #[test]
+    fn xtsave_and_xtrestore_do_not_clobber_scroll_region_or_saved_cursor() {
+        use super::*;
+        use zellij_utils::data::{Palette, Style};
+        let mut grid = Grid::new(GridOptions {
+            rows: 10,
+            columns: 40,
+            terminal_emulator_colors: Rc::new(RefCell::new(Palette::default())),
+            terminal_emulator_color_codes: Rc::new(RefCell::new(HashMap::new())),
+            link_handler: Rc::new(RefCell::new(LinkHandler::new())),
+            character_cell_size: Rc::new(RefCell::new(None)),
+            sixel_image_store: Rc::new(RefCell::new(SixelImageStore::default())),
+            style: Style::default(),
+            debug: false,
+            arrow_fonts: false,
+            styled_underlines: false,
+            osc8_hyperlinks: false,
+            explicitly_disable_kitty_keyboard_protocol: false,
+        });
+        let mut parser = vte::Parser::new();
+        // Move cursor to (3, 5), save via ESC 7, then emit XTSAVE (?1000;1006s) and XTRESTORE (?1000;1006r)
+        for &b in b"\x1b[4;6H\x1b7\x1b[1;1H\x1b[?1000;1006s\x1b[?1000;1006r\x1b8" {
+            parser.advance(&mut grid, b);
+        }
+        assert_eq!(
+            grid.scroll_region,
+            (0, 9),
+            "XTRESTORE must not mutate DECSTBM scroll_region"
+        );
+        assert_eq!(
+            (grid.cursor.x, grid.cursor.y),
+            (5, 3),
+            "XTSAVE must not overwrite ESC 7 cursor"
+        );
+    }
+
+    #[test]
+    fn osc7_payload_captures_valid_uri_and_rejects_c0_and_c1_control_chars() {
+        use super::*;
+        use zellij_utils::data::{Palette, Style};
+        let mut grid = Grid::new(GridOptions {
+            rows: 5,
+            columns: 20,
+            terminal_emulator_colors: Rc::new(RefCell::new(Palette::default())),
+            terminal_emulator_color_codes: Rc::new(RefCell::new(HashMap::new())),
+            link_handler: Rc::new(RefCell::new(LinkHandler::new())),
+            character_cell_size: Rc::new(RefCell::new(None)),
+            sixel_image_store: Rc::new(RefCell::new(SixelImageStore::default())),
+            style: Style::default(),
+            debug: false,
+            arrow_fonts: false,
+            styled_underlines: false,
+            osc8_hyperlinks: false,
+            explicitly_disable_kitty_keyboard_protocol: false,
+        });
+        let mut parser = vte::Parser::new();
+        for &b in b"\x1b]7;file://dragon/Volumes/vc-workspace\x1b\\" {
+            parser.advance(&mut grid, b);
+        }
+        assert_eq!(
+            grid.osc7_payload(),
+            Some("file://dragon/Volumes/vc-workspace")
+        );
+
+        // C1 control U+009B (CSI) encoded in UTF-8 (\xc2\x9b) must be rejected
+        for &b in b"\x1b]7;file://dragon/evil\xc2\x9b2J\x1b\\" {
+            parser.advance(&mut grid, b);
+        }
+        assert_eq!(
+            grid.osc7_payload(),
+            Some("file://dragon/Volumes/vc-workspace")
+        );
     }
 
     #[test]

@@ -89,36 +89,50 @@ export async function getClientId(token, rememberMe, hasAuthenticationCookie) {
     }
 }
 
+let pendingAuthPromise = null;
+
 /**
- * Initialize authentication flow and return client ID
+ * Initialize authentication flow and return client ID, coalescing concurrent callers (#5542)
  * @returns {Promise<string>} Client ID
  */
 export async function initAuthentication() {
-    let token = null;
-    let remember = null;
-    let hasAuthenticationCookie = document.body.dataset.authenticated === "true";
-
-    if (!hasAuthenticationCookie) {
-        const tokenResult = await waitForSecurityToken();
-        token = tokenResult.token;
-        remember = tokenResult.remember;
+    if (pendingAuthPromise) {
+        return pendingAuthPromise;
     }
+    pendingAuthPromise = (async () => {
+        let token = null;
+        let remember = null;
+        let hasAuthenticationCookie = document.body.dataset.authenticated === "true";
 
-    let webClientId;
-
-    while (!webClientId) {
-        webClientId = await getClientId(
-            token,
-            remember,
-            hasAuthenticationCookie
-        );
-        if (!webClientId) {
-            hasAuthenticationCookie = false;
+        if (!hasAuthenticationCookie) {
             const tokenResult = await waitForSecurityToken();
             token = tokenResult.token;
             remember = tokenResult.remember;
         }
-    }
 
-    return webClientId;
+        let webClientId;
+
+        while (!webClientId) {
+            webClientId = await getClientId(
+                token,
+                remember,
+                hasAuthenticationCookie
+            );
+            if (!webClientId) {
+                hasAuthenticationCookie = false;
+                const tokenResult = await waitForSecurityToken();
+                token = tokenResult.token;
+                remember = tokenResult.remember;
+            }
+        }
+
+        document.body.dataset.authenticated = "true";
+        return webClientId;
+    })();
+
+    try {
+        return await pendingAuthPromise;
+    } finally {
+        pendingAuthPromise = null;
+    }
 }

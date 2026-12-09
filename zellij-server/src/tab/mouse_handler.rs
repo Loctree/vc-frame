@@ -422,9 +422,16 @@ impl MouseHandler {
         event: &MouseEvent,
         client_id: ClientId,
     ) -> Result<MouseEffect> {
+        let gesture_was_held = tab.tab_wide_mouse_gesture_is_held();
         let context = Self::gather_mouse_event_context(tab, event, client_id)?;
         let action = Self::determine_mouse_action(event, &context)?;
-        Self::execute_mouse_action(tab, action, event, client_id)
+        let effect = Self::execute_mouse_action(tab, action, event, client_id)?;
+        match (gesture_was_held, tab.tab_wide_mouse_gesture_is_held()) {
+            (false, true) => tab.mouse_gesture_owner = Some(client_id),
+            (_, false) => tab.mouse_gesture_owner = None,
+            (true, true) => {},
+        }
+        Ok(effect)
     }
 
     fn gather_mouse_event_context(
@@ -1075,46 +1082,24 @@ impl MouseHandler {
         let mut leave_clipboard_message = false;
         let copy_on_release = tab.copy_on_select;
 
+        // Zellij consumed the press that started this selection (it never reached the pane's
+        // program), so the release belongs to Zellij as well even if the program tracks mouse.
         if let Some(pane_with_selection) = tab
             .selecting_with_mouse_in_pane
+            .take()
             .and_then(|p_id| tab.get_pane_with_id_mut(p_id))
         {
-            let mut relative_position = pane_with_selection.relative_position(&position);
-
-            relative_position.change_column(
-                (relative_position.column()).min(pane_with_selection.get_content_columns()),
-            );
-
-            relative_position.change_line(
-                (relative_position.line())
-                    .max(0)
-                    .min(pane_with_selection.get_content_rows() as isize),
-            );
-
-            if let Some(mouse_event) =
-                pane_with_selection.mouse_left_click_release(&relative_position)
+            let relative_position = pane_with_selection.relative_position(&position);
+            pane_with_selection.end_selection(&relative_position, client_id);
+            if pane_with_selection.supports_mouse_selection()
+                && copy_on_release
+                && let Some(selected_text) = pane_with_selection.get_selected_text(client_id)
             {
-                tab.write_to_active_terminal(&None, mouse_event.into_bytes(), false, client_id)
+                leave_clipboard_message = true;
+                tab.write_selection_to_clipboard(&selected_text)
                     .with_context(err_context)?;
-            } else {
-                let relative_position = pane_with_selection.relative_position(&position);
-                pane_with_selection.end_selection(&relative_position, client_id);
-                if pane_with_selection.supports_mouse_selection() && copy_on_release {
-                    let selected_text = pane_with_selection.get_selected_text(client_id);
-                    if let Some(selected_text) = selected_text {
-                        leave_clipboard_message = true;
-                        tab.write_selection_to_clipboard(&selected_text)
-                            .with_context(err_context)?;
-                    }
-                }
             }
         }
-        // Clear the selection latch on every release path — not only when the
-        // selection ended in-pane. If the pane's application enabled mouse
-        // tracking between press and release, the release is forwarded to the
-        // terminal above; if the selecting pane closed, the lookup misses.
-        // Leaving the latch set makes determine_mouse_action swallow every
-        // subsequent press in this tab.
         tab.selecting_with_mouse_in_pane = None;
 
         if leave_clipboard_message {

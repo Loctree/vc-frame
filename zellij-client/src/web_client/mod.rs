@@ -2,6 +2,7 @@ pub mod control_message;
 
 pub(crate) mod authentication;
 mod connection_manager;
+pub mod fleet_dashboard;
 mod host_query_seed;
 mod http_handlers;
 mod ipc_listener;
@@ -42,6 +43,7 @@ use std::io::{BufRead, BufReader};
 use zellij_utils::input::{config::Config, options::Options};
 
 use authentication::auth_middleware;
+use fleet_dashboard::{fleet_status_handler, serve_fleet_page};
 use http_handlers::{
     create_new_client, get_static_asset, login_handler, serve_html, version_handler,
 };
@@ -211,10 +213,7 @@ pub async fn serve_web_client(params: ServeWebClientParams) {
         log::error!("Failed to configure web server listener as non-blocking: {error}");
         return;
     }
-    let Some(config_file_path) = config_file_path.or_else(Config::default_config_file_path) else {
-        log::error!("Failed to find default config file path");
-        return;
-    };
+    let config_file_path = config_file_path.or_else(Config::default_config_file_path);
     let connection_table = Arc::new(Mutex::new(ConnectionTable::default()));
     let server_handle = Handle::new();
     let session_manager = session_manager.unwrap_or_else(|| Arc::new(RealSessionManager));
@@ -261,8 +260,10 @@ pub async fn serve_web_client(params: ServeWebClientParams) {
         .route("/ws/terminal", any(ws_handler_terminal))
         .route("/ws/terminal/{session}", any(ws_handler_terminal))
         .route("/session", post(create_new_client))
+        .route("/api/fleet/status", get(fleet_status_handler))
         .route_layer(middleware::from_fn(auth_middleware))
         .route("/", get(serve_html))
+        .route("/fleet", get(serve_fleet_page))
         .route("/{session}", get(serve_html))
         .route("/assets/{*path}", get(get_static_asset))
         .route("/command/login", post(login_handler))

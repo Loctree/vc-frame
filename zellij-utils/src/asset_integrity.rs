@@ -82,8 +82,7 @@ pub fn verify_embedded_plugins() -> PluginReceiptCheck {
     verify_map_against_receipt(
         crate::consts::ASSET_MAP.iter().filter_map(|(path, bytes)| {
             let name = path.file_name()?.to_str()?;
-            name.ends_with(".wasm")
-                .then(|| (name.to_owned(), bytes.as_slice()))
+            name.ends_with(".wasm").then(|| (name.to_owned(), *bytes))
         }),
         &receipt,
     )

@@ -12,18 +12,68 @@ use crate::web_client::types::{AppState, TerminalParams};
 use axum::{
     extract::{
         Path as AxumPath, Query, State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code},
     },
     response::IntoResponse,
 };
 use futures::StreamExt;
 use std::sync::{Arc, atomic::AtomicBool};
+use std::time::Duration;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use zellij_utils::{
     input::mouse::MouseEvent,
     ipc::{ClientToServerMsg, PixelDimensions},
     pane_size::SizeInPixels,
 };
+
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PONG_TIMEOUT: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeartbeatTick {
+    SendPing,
+    TimedOut,
+}
+
+struct Heartbeat {
+    interval: Interval,
+    last_pong: Instant,
+    pong_timeout: Duration,
+}
+
+impl Heartbeat {
+    fn new(ping_interval: Duration, pong_timeout: Duration) -> Self {
+        let now = Instant::now();
+        let mut interval = tokio::time::interval_at(now + ping_interval, ping_interval);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Heartbeat {
+            interval,
+            last_pong: now,
+            pong_timeout,
+        }
+    }
+
+    async fn tick(&mut self) -> HeartbeatTick {
+        self.interval.tick().await;
+        if self.last_pong.elapsed() > self.pong_timeout {
+            HeartbeatTick::TimedOut
+        } else {
+            HeartbeatTick::SendPing
+        }
+    }
+
+    fn pong_received(&mut self) {
+        self.last_pong = Instant::now();
+    }
+}
+
+enum TerminalSocketEvent {
+    Frame(Message),
+    Closed,
+    FinalizeIdle,
+    Heartbeat(HeartbeatTick),
+}
 
 pub async fn ws_handler_control(
     ws: WebSocketUpgrade,
@@ -58,6 +108,8 @@ async fn handle_ws_control(
 
     let (control_channel_tx, control_channel_rx) = tokio::sync::mpsc::unbounded_channel();
     send_control_messages_to_client(control_channel_rx, control_socket_tx);
+    let heartbeat_tx = control_channel_tx.clone();
+    let mut heartbeat = Heartbeat::new(PING_INTERVAL, PONG_TIMEOUT);
 
     let _ = control_channel_tx.send(Message::Text(
         serde_json::to_string(&set_config_msg).unwrap().into(),
@@ -88,7 +140,29 @@ async fn handle_ws_control(
 
     let mut set_client_control_channel = false;
 
-    while let Some(Ok(msg)) = control_socket_rx.next().await {
+    loop {
+        let msg = tokio::select! {
+            msg = control_socket_rx.next() => match msg {
+                Some(Ok(msg)) => msg,
+                _ => break,
+            },
+            tick = heartbeat.tick() => {
+                match tick {
+                    HeartbeatTick::SendPing => {
+                        let _ = heartbeat_tx.send(Message::Ping(Default::default()));
+                    },
+                    HeartbeatTick::TimedOut => {
+                        log::warn!("Control WebSocket timed out (no Pong received within 45s)");
+                        let _ = heartbeat_tx.send(Message::Close(Some(CloseFrame {
+                            code: close_code::NORMAL,
+                            reason: "Connection timed out".into(),
+                        })));
+                        break;
+                    },
+                }
+                continue;
+            },
+        };
         match msg {
             Message::Text(msg) => {
                 let deserialized_msg: Result<WebClientToWebServerControlMessage, _> =
@@ -127,6 +201,9 @@ async fn handle_ws_control(
                         log::error!("Failed to deserialize client msg: {:?}", e);
                     },
                 }
+            },
+            Message::Pong(_) => {
+                heartbeat.pong_received();
             },
             Message::Close(_) => {
                 return;
@@ -174,6 +251,7 @@ async fn handle_ws_terminal(
 
     let (client_terminal_channel_tx, mut client_terminal_channel_rx) = socket.split();
     let (stdout_channel_tx, stdout_channel_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (terminal_frame_tx, terminal_frame_rx) = tokio::sync::mpsc::unbounded_channel();
     state
         .connection_table
         .lock()
@@ -190,7 +268,7 @@ async fn handle_ws_terminal(
         expected_session_incarnation: params.expected_session_incarnation,
         config: state.config.lock().unwrap().clone(),
         config_options: state.config_options.clone(),
-        config_file_path: Some(state.config_file_path.clone()),
+        config_file_path: state.config_file_path.clone(),
         web_client_id: web_client_id.clone(),
         session_manager: state.session_manager.clone(),
         attachment_complete_tx: Some(attachment_complete_tx),
@@ -205,6 +283,7 @@ async fn handle_ws_terminal(
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     render_to_client(
         stdout_channel_rx,
+        terminal_frame_rx,
         client_terminal_channel_tx,
         terminal_channel_cancellation_token.clone(),
         should_not_reconnect,
@@ -234,26 +313,38 @@ async fn handle_ws_terminal(
     // split across two WebSocket frames resolves on the second frame.
     let mut stdin_session = StdinSession::new(explicitly_disable_kitty_keyboard_protocol);
     let finalize_idle = std::time::Duration::from_millis(50);
+    let mut heartbeat = Heartbeat::new(PING_INTERVAL, PONG_TIMEOUT);
     loop {
-        // When termwiz is holding ambiguous-but-complete events from
-        // the previous frame, race the next frame against an idle
-        // timeout so the held events still drain if no further frame
-        // arrives.
-        let result = if stdin_session.pending_finalize() {
-            tokio::select! {
-                msg = client_terminal_channel_rx.next() => Some(msg),
-                _ = tokio::time::sleep(finalize_idle) => None,
-            }
-        } else {
-            Some(client_terminal_channel_rx.next().await)
+        let event = tokio::select! {
+            msg = client_terminal_channel_rx.next() => match msg {
+                Some(Ok(m)) => TerminalSocketEvent::Frame(m),
+                _ => TerminalSocketEvent::Closed,
+            },
+            _ = tokio::time::sleep(finalize_idle), if stdin_session.pending_finalize() => {
+                TerminalSocketEvent::FinalizeIdle
+            },
+            tick = heartbeat.tick() => TerminalSocketEvent::Heartbeat(tick),
         };
-        let msg = match result {
-            Some(Some(Ok(m))) => m,
-            Some(_) => break,
-            None => {
-                // Idle timeout fired with `pending_finalize` set:
-                // drain any ambiguous-but-complete events termwiz held
-                // back on the previous frame.
+        let msg = match event {
+            TerminalSocketEvent::Frame(m) => m,
+            TerminalSocketEvent::Closed => break,
+            TerminalSocketEvent::Heartbeat(HeartbeatTick::SendPing) => {
+                let _ = terminal_frame_tx.send(Message::Ping(Default::default()));
+                continue;
+            },
+            TerminalSocketEvent::Heartbeat(HeartbeatTick::TimedOut) => {
+                log::warn!(
+                    "Terminal WebSocket for web_client_id {} timed out (no Pong received)",
+                    web_client_id
+                );
+                state
+                    .connection_table
+                    .lock()
+                    .unwrap()
+                    .remove_client(&web_client_id);
+                break;
+            },
+            TerminalSocketEvent::FinalizeIdle => {
                 match state
                     .connection_table
                     .lock()
@@ -265,8 +356,6 @@ async fn handle_ws_terminal(
                         stdin_session.finalize(&*client_connection, &mut mouse_old_event);
                     },
                     _ => {
-                        // No client to send drained events to — clear the
-                        // flag so we don't busy-loop the idle timer.
                         stdin_session.clear_pending_finalize();
                     },
                 }
@@ -309,6 +398,9 @@ async fn handle_ws_terminal(
                     &mut mouse_old_event,
                     &mut stdin_session,
                 );
+            },
+            Message::Pong(_) => {
+                heartbeat.pong_received();
             },
             Message::Close(_) => {
                 state
@@ -421,5 +513,18 @@ mod tests {
             },
             other => panic!("expected TerminalResize, got {:?}", other),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_sends_pings_until_pong_timeout() {
+        let mut heartbeat = Heartbeat::new(PING_INTERVAL, PONG_TIMEOUT);
+        assert_eq!(heartbeat.tick().await, HeartbeatTick::SendPing);
+        assert_eq!(heartbeat.tick().await, HeartbeatTick::TimedOut);
+
+        let mut heartbeat = Heartbeat::new(PING_INTERVAL, PONG_TIMEOUT);
+        assert_eq!(heartbeat.tick().await, HeartbeatTick::SendPing);
+        heartbeat.pong_received();
+        assert_eq!(heartbeat.tick().await, HeartbeatTick::SendPing);
+        assert_eq!(heartbeat.tick().await, HeartbeatTick::TimedOut);
     }
 }
