@@ -240,8 +240,9 @@ pub(crate) fn background_jobs_main(
     let last_serialization_time = Arc::new(Mutex::new(Instant::now()));
     let serialization_interval = serialization_interval.map(|s| s * 1000); // convert to
     // milliseconds
+    type ScheduledRenderDeadline = (Mutex<(Option<Instant>, bool)>, tokio::sync::Notify);
     let last_render_request: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-    let scheduled_render_deadline: Arc<(Mutex<(Option<Instant>, bool)>, tokio::sync::Notify)> =
+    let scheduled_render_deadline: Arc<ScheduledRenderDeadline> =
         Arc::new((Mutex::new((None, false)), tokio::sync::Notify::new()));
     let pending_help_text_clear: Arc<Mutex<HashMap<ClientId, Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));

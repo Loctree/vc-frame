@@ -1,5 +1,5 @@
 use crate::input_handler::from_termwiz;
-use crate::keyboard_parser::{KittyFeedRest, KittyKeyboardParser};
+use crate::keyboard_parser::{KittyKeyboardParser, KittyParseItem};
 use crate::os_input_output::ClientOsApi;
 use crate::web_client::types::BRACKETED_PASTE_END;
 use crate::web_client::types::BRACKETED_PASTE_START;
@@ -21,6 +21,7 @@ use zellij_utils::{
 pub struct StdinSession {
     kitty_parser: KittyKeyboardParser,
     input_parser: InputParser,
+    current_buffer: Vec<u8>,
     explicitly_disable_kitty_keyboard_protocol: bool,
     /// Set when the last frame left the termwiz parser holding an
     /// ambiguous-but-complete event (e.g. a bare ESC). Cleared by
@@ -33,6 +34,7 @@ impl StdinSession {
         StdinSession {
             kitty_parser: KittyKeyboardParser::new(),
             input_parser: InputParser::new(),
+            current_buffer: Vec::new(),
             explicitly_disable_kitty_keyboard_protocol,
             pending_finalize: false,
         }
@@ -56,17 +58,28 @@ impl StdinSession {
     /// loop after an idle interval with no further frames, mirroring
     /// `stdin_handler::finalize_events`.
     pub fn finalize(&mut self, os_input: &dyn ClientOsApi, mouse_old_event: &mut MouseEvent) {
-        let mut events = vec![];
-        self.input_parser.parse(
-            &[],
-            |input_event: InputEvent| {
-                events.push(input_event);
-            },
-            false,
-        );
-        for input_event in events {
-            dispatch_termwiz_event(os_input, mouse_old_event, input_event, &[]);
+        if !self.explicitly_disable_kitty_keyboard_protocol {
+            let stranded = self.kitty_parser.flush_incomplete();
+            if !stranded.is_empty() {
+                forward_web_passthrough_bytes(
+                    &stranded,
+                    false,
+                    &mut self.input_parser,
+                    &mut self.current_buffer,
+                    os_input,
+                    mouse_old_event,
+                );
+            }
         }
+        forward_web_passthrough_bytes(
+            &[],
+            false,
+            &mut self.input_parser,
+            &mut self.current_buffer,
+            os_input,
+            mouse_old_event,
+        );
+        self.current_buffer.clear();
         self.pending_finalize = false;
     }
 }
@@ -101,6 +114,7 @@ fn dispatch_termwiz_event(
                 is_cli_client: false,
             });
         },
+        InputEvent::FocusGained | InputEvent::FocusLost => {},
         InputEvent::Paste(pasted_text) => {
             os_input.send_to_server(ClientToServerMsg::Action {
                 action: Action::Write {
@@ -146,6 +160,7 @@ use tokio_util::sync::CancellationToken;
 
 pub fn render_to_client(
     mut stdout_channel_rx: UnboundedReceiver<String>,
+    mut frame_channel_rx: UnboundedReceiver<Message>,
     mut client_channel_tx: SplitSink<WebSocket, Message>,
     cancellation_token: CancellationToken,
     should_not_reconnect: Arc<AtomicBool>,
@@ -188,6 +203,11 @@ pub fn render_to_client(
                         None => break,
                     }
                 }
+                Some(frame) = frame_channel_rx.recv() => {
+                    if client_channel_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -206,81 +226,76 @@ pub fn send_control_messages_to_client(
     });
 }
 
+fn realign_web_buffer(current_buffer: &mut Vec<u8>, input_parser: &InputParser) {
+    let buffered = input_parser.buffered_len();
+    if current_buffer.len() > buffered {
+        let stale = current_buffer.len() - buffered;
+        current_buffer.drain(..stale);
+    }
+}
+
+fn forward_web_passthrough_bytes(
+    bytes: &[u8],
+    maybe_more: bool,
+    input_parser: &mut InputParser,
+    current_buffer: &mut Vec<u8>,
+    os_input: &dyn ClientOsApi,
+    mouse_old_event: &mut MouseEvent,
+) {
+    current_buffer.extend_from_slice(bytes);
+    let mut events = Vec::new();
+    input_parser.parse_with_consumed(
+        bytes,
+        |input_event: InputEvent, consumed: usize| {
+            events.push((input_event, consumed));
+        },
+        maybe_more,
+    );
+    for (input_event, consumed) in events {
+        let take = consumed.min(current_buffer.len());
+        let raw_bytes: Vec<u8> = current_buffer.drain(..take).collect();
+        dispatch_termwiz_event(os_input, mouse_old_event, input_event, &raw_bytes);
+    }
+    realign_web_buffer(current_buffer, input_parser);
+}
+
 pub fn parse_stdin(
     buf: &[u8],
     os_input: Box<dyn ClientOsApi>,
     mouse_old_event: &mut MouseEvent,
     session: &mut StdinSession,
 ) {
-    // A coalesced WebSocket frame can carry several complete Kitty
-    // sequences — each resolved key is sent with its own raw bytes.
-    // Only the unconsumed tail falls through to the termwiz parser.
-    let mut buf = buf;
-    if !session.explicitly_disable_kitty_keyboard_protocol {
-        let feed_result = session.kitty_parser.feed(buf);
-        for (key_with_modifier, seq_bytes) in feed_result.keys {
-            os_input.send_to_server(ClientToServerMsg::Key {
-                key: key_with_modifier,
-                raw_bytes: seq_bytes,
-                is_kitty_keyboard_protocol: true,
-            });
-        }
-        match feed_result.rest {
-            KittyFeedRest::Consumed => {
-                return;
-            },
-            KittyFeedRest::Incomplete | KittyFeedRest::Passthrough => {
-                buf = &buf[feed_result.consumed_up_to..];
-            },
-        }
-    }
+    let items = if session.explicitly_disable_kitty_keyboard_protocol {
+        vec![KittyParseItem::Passthrough(buf.to_vec())]
+    } else {
+        session.kitty_parser.feed_ordered(buf)
+    };
 
-    // maybe_more = true so termwiz buffers ambiguous prefixes across
-    // WebSocket frames; the WebSocket loop calls `session.finalize`
-    // after an idle interval to drain any remaining ambiguous events.
-    let maybe_more = true;
-    let mut events = vec![];
-    session.input_parser.parse(
-        buf,
-        |input_event: InputEvent| {
-            events.push(input_event);
-        },
-        maybe_more,
-    );
-
-    let single_event = events.len() == 1;
-    for input_event in events.into_iter() {
-        match input_event {
-            InputEvent::Key(key_event) => {
-                // For multi-event buffers (e.g. IME composition), avoid
-                // duplicating the full buffer for each unmodified Char event.
-                // Non-Char or modified keys still use the original buffer.
-                let raw_bytes = if single_event {
-                    buf.to_vec()
-                } else {
-                    use zellij_utils::vendored::termwiz::input::{KeyCode, Modifiers};
-                    match (&key_event.key, key_event.modifiers) {
-                        (KeyCode::Char(c), m) if m == Modifiers::NONE => {
-                            let mut char_buf = [0u8; 4];
-                            c.encode_utf8(&mut char_buf).as_bytes().to_vec()
-                        },
-                        _ => buf.to_vec(),
-                    }
-                };
-                let key = cast_termwiz_key(key_event.clone(), &raw_bytes, None);
+    for item in items {
+        match item {
+            KittyParseItem::Key(key_with_modifier, seq_bytes) => {
                 os_input.send_to_server(ClientToServerMsg::Key {
-                    key: key.clone(),
-                    raw_bytes,
-                    is_kitty_keyboard_protocol: false,
+                    key: key_with_modifier,
+                    raw_bytes: seq_bytes,
+                    is_kitty_keyboard_protocol: true,
                 });
             },
-            other => {
-                dispatch_termwiz_event(&*os_input, mouse_old_event, other, buf);
+            KittyParseItem::Passthrough(bytes) => {
+                forward_web_passthrough_bytes(
+                    &bytes,
+                    true,
+                    &mut session.input_parser,
+                    &mut session.current_buffer,
+                    &*os_input,
+                    mouse_old_event,
+                );
             },
         }
     }
 
-    session.pending_finalize = true;
+    session.pending_finalize = session.kitty_parser.has_incomplete()
+        || session.input_parser.buffered_len() > 0
+        || !session.current_buffer.is_empty();
 }
 
 #[cfg(test)]
@@ -493,5 +508,101 @@ mod tests {
                 other => panic!("expected Key, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn focus_reports_are_not_typed_into_the_session() {
+        let os_input = RecordingOsInput::default();
+        let mut mouse_old_event = MouseEvent::new();
+        let mut session = super::StdinSession::new(false);
+
+        parse_stdin(
+            b"\x1b[Ia\x1b[Ob",
+            Box::new(os_input.clone()),
+            &mut mouse_old_event,
+            &mut session,
+        );
+
+        let sent = os_input.take_sent_messages();
+        let raw_bytes: Vec<Vec<u8>> = sent
+            .into_iter()
+            .map(|message| match message {
+                ClientToServerMsg::Key { raw_bytes, .. } => raw_bytes,
+                other => panic!("expected key message, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(raw_bytes, vec![b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
+    fn fragmented_focus_report_resolves_across_frames() {
+        let os_input = RecordingOsInput::default();
+        let mut mouse_old_event = MouseEvent::new();
+        let mut session = super::StdinSession::new(false);
+
+        parse_stdin(
+            b"\x1b[",
+            Box::new(os_input.clone()),
+            &mut mouse_old_event,
+            &mut session,
+        );
+        assert!(os_input.take_sent_messages().is_empty());
+
+        parse_stdin(
+            b"I",
+            Box::new(os_input.clone()),
+            &mut mouse_old_event,
+            &mut session,
+        );
+        assert!(os_input.take_sent_messages().is_empty());
+
+        parse_stdin(
+            b"z",
+            Box::new(os_input.clone()),
+            &mut mouse_old_event,
+            &mut session,
+        );
+        let sent = os_input.take_sent_messages();
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            ClientToServerMsg::Key { raw_bytes, .. } => assert_eq!(raw_bytes, &b"z".to_vec()),
+            other => panic!("expected Key, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_sgr_mouse_and_polish_utf8_input_preserves_every_keystroke() {
+        let os_input = RecordingOsInput::default();
+        let mut mouse_old_event = MouseEvent::new();
+        let mut session = super::StdinSession::new(false);
+
+        for chunk in [
+            &b"\x1b[<35;40;"[..],
+            &b"12Mdo"[..],
+            "kł".as_bytes(),
+            &b"adnie"[..],
+        ] {
+            parse_stdin(
+                chunk,
+                Box::new(os_input.clone()),
+                &mut mouse_old_event,
+                &mut session,
+            );
+        }
+
+        let sent = os_input.take_sent_messages();
+        let mut mouse_count = 0usize;
+        let mut typed = String::new();
+        for msg in sent {
+            match msg {
+                ClientToServerMsg::Action { .. } => mouse_count += 1,
+                ClientToServerMsg::Key { raw_bytes, .. } => {
+                    typed.push_str(std::str::from_utf8(&raw_bytes).expect("valid utf8 key"));
+                },
+                other => panic!("unexpected msg: {other:?}"),
+            }
+        }
+        assert_eq!(mouse_count, 1);
+        assert_eq!(typed, "dokładnie");
     }
 }
