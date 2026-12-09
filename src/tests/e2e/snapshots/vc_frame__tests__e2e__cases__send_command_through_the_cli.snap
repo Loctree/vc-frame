@@ -8,7 +8,7 @@ expression: last_snapshot
 │script.sh"                                                               ││foo-2                                                                    │
 │terminal_1                                                               ││█                                                                        │
 │$                                                                        ││                                                                         │
-│$                                                                        ││                                                                         │
+│                                                                         ││                                                                         │
 │                                                                         ││                                                                         │
 │                                                                         ││                                                                         │
 │                                                                         ││                                                                         │
