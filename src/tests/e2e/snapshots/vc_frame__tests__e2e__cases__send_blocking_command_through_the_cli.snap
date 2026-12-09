@@ -7,10 +7,10 @@ expression: last_snapshot
 │$ /usr/src/zellij/zellij run --blocking --floating --close-on-exit -- bash -c 'sleep 2 && exit 42'                                                  │
 │terminal_1                                                                                                                                          │
 │$                                                                                                                                                   │
-│$                                                                                                                                                   │
-│0                                                                                                                                                   │
-│$                                                                                                                                                   │
+│42                                                                                                                                                  │
 │$ █                                                                                                                                                 │
+│                                                                                                                                                    │
+│                                                                                                                                                    │
 │                                                                                                                                                    │
 │                                                                                                                                                    │
 │                                                                                                                                                    │
