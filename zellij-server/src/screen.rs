@@ -2085,6 +2085,7 @@ pub(crate) struct Screen {
     /// shared by every attached client — there is one canvas, so there is one
     /// theme. Cleared only by a server restart.
     theme_mode_pinned: bool,
+    last_forwarded_osc7: HashMap<ClientId, Option<String>>,
 }
 
 struct PreparedApplyLayout {
@@ -3885,6 +3886,7 @@ impl Screen {
             host_theme_dark_styling: None,
             host_theme_light_styling: None,
             theme_mode_pinned: false,
+            last_forwarded_osc7: HashMap::new(),
         }
     }
 
@@ -6763,7 +6765,34 @@ impl Screen {
                 );
             }
 
-            if non_watcher_output_was_dirty || has_bell {
+            let mut has_osc7_update = false;
+            for (&client_id, &tab_index) in &self.active_tab_ids {
+                if self.watcher_clients.contains_key(&client_id) {
+                    continue;
+                }
+                if let Some(tab) = self.tabs.get(&tab_index) {
+                    let current_osc7 = tab
+                        .get_active_pane(client_id)
+                        .and_then(|pane| pane.osc7_payload());
+                    let last = self
+                        .last_forwarded_osc7
+                        .get(&client_id)
+                        .and_then(|s| s.as_deref());
+                    if current_osc7 != last {
+                        if let Some(uri) = current_osc7 {
+                            output.add_post_vte_instruction_to_client(
+                                client_id,
+                                &format!("\x1b]7;{}\x1b\\", uri),
+                            );
+                            has_osc7_update = true;
+                        }
+                        self.last_forwarded_osc7
+                            .insert(client_id, current_osc7.map(|s| s.to_owned()));
+                    }
+                }
+            }
+
+            if non_watcher_output_was_dirty || has_bell || has_osc7_update {
                 let serialized_output = output.serialize().context(err_context)?;
                 let _ = self
                     .bus
@@ -7747,6 +7776,7 @@ impl Screen {
             Ordering::Relaxed,
         );
         self.pane_render_subscribers.remove(&client_id);
+        self.last_forwarded_osc7.remove(&client_id);
         if !was_interactive && previously_active_tab_id.is_none() {
             // Transient CLI / pipe clients never AddClient. Retiring chrome,
             // walking every tab, and broadcasting PaneUpdate/TabUpdate/
