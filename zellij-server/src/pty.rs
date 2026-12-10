@@ -38,6 +38,8 @@ use zellij_utils::{
     session_serialization,
 };
 
+mod composer;
+
 /// Shared admission for explicit saves and periodic capture. No partial layout
 /// or content map escapes this boundary, and explicit callers receive failure.
 pub(crate) fn serialize_session_layout_for_save(
@@ -2233,7 +2235,7 @@ impl Pty {
 
         // returns the terminal id
         let terminal_action = terminal_action.map(resolve_cwd_only_request);
-        let terminal_action = match client_or_tab_index {
+        let mut terminal_action = match client_or_tab_index {
             ClientTabIndexOrPaneId::ClientId(client_id) => {
                 let mut terminal_action =
                     terminal_action.unwrap_or_else(|| self.get_default_terminal(None, None));
@@ -2279,6 +2281,20 @@ impl Pty {
             return Ok((terminal_id, starts_held));
         }
 
+        let close_composer_on_success =
+            if let TerminalAction::RunCommand(command) = &mut terminal_action {
+                let source = match client_or_tab_index {
+                    ClientTabIndexOrPaneId::ClientId(client_id) => {
+                        self.active_panes.get(&client_id).copied()
+                    },
+                    ClientTabIndexOrPaneId::PaneId(pane_id) => Some(pane_id),
+                    ClientTabIndexOrPaneId::TabIndex(_) => None,
+                };
+                composer::prepare(command, source)
+            } else {
+                false
+            };
+
         let originating_command_plugin = Arc::new(originating_command_plugin.clone());
         let originating_edit_plugin = Arc::new(originating_edit_plugin.clone());
         let quit_cb = Box::new({
@@ -2313,7 +2329,7 @@ impl Pty {
                     }
                 }
 
-                if hold_on_close {
+                if hold_on_close && !(close_composer_on_success && exit_status == Some(0)) {
                     let _ = senders.send_to_screen(ScreenInstruction::HoldPane(
                         pane_id,
                         exit_status,
