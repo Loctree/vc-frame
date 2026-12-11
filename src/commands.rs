@@ -34,7 +34,7 @@ use zellij_utils::web_authentication_tokens::{
 use miette::{Report, Result};
 use zellij_server::{os_input_output::get_server_os_input, start_server as start_server_impl};
 use zellij_utils::{
-    cli::{CliAction, CliArgs, Command, SessionCommand, Sessions},
+    cli::{CliAction, CliArgs, Command, Sessions},
     data::{ConnectToSession, LayoutInfo},
     envs,
     input::{
@@ -668,20 +668,6 @@ fn attach_with_session_name(
     }
 }
 
-/// Local attach already received Attach Options through `Setup::from_cli_args`
-/// (`merge_attach_command_options` then `Options::merge`).
-/// `Options::merge_from_cli` XORs explicit booleans, so applying the same
-/// `--simplified-ui` / `--pane-frames` / other attach bools a second time
-/// inverts them (`true ^ true` and `false ^ false` both become `false`).
-fn local_attach_config_options(
-    config_options: Options,
-    attach_options: Option<&SessionCommand>,
-) -> Options {
-    match attach_options {
-        Some(SessionCommand::Options(_)) | None => config_options,
-    }
-}
-
 pub(crate) fn start_client(opts: CliArgs) {
     start_client_with_initial_tab(opts, None);
 }
@@ -851,14 +837,12 @@ fn start_client_with_initial_tab(opts: CliArgs, initial_tab: Option<usize>) {
                     std::process::exit(2);
                 }
             } else {
-                // Attach Options were already merged in Setup::from_cli_args.
-                // Options::merge_from_cli XORs explicit booleans, so a second
-                // pass inverts --simplified-ui true|false (and the other attach
-                // bools). Reconnect rewrites this command with options: None
-                // and reloads config_options_without_layout, which also went
-                // through from_cli_args once. Remote attach rejects options.
-                let config_options =
-                    local_attach_config_options(config_options, options.as_deref());
+                // Attach Options were already merged in Setup::from_cli_args
+                // via Options::merge (last-wins). Do not merge_from_cli again:
+                // that XOR of explicit booleans inverts --simplified-ui
+                // true|false. Reconnect rewrites options to None and reloads
+                // config_options_without_layout (already merged once). Remote
+                // attach still rejects options above.
                 should_create_detached = create_background;
 
                 let expected = match reconnect_to_session.as_ref() {
@@ -1387,101 +1371,6 @@ mod bare_start_tests {
         );
         assert_eq!(cwd_session_name_base(".."), None);
         assert_eq!(cwd_session_name_base(""), None);
-    }
-}
-
-#[cfg(test)]
-mod attach_options_tests {
-    use super::local_attach_config_options;
-    use zellij_utils::{
-        cli::{CliArgs, Command, SessionCommand, Sessions},
-        input::options::Options,
-        setup::Setup,
-    };
-
-    fn attach_cli(simplified_ui: Option<bool>, pane_frames: Option<bool>) -> CliArgs {
-        let options = if simplified_ui.is_some() || pane_frames.is_some() {
-            Some(Box::new(SessionCommand::Options(Options {
-                simplified_ui,
-                pane_frames,
-                ..Default::default()
-            })))
-        } else {
-            None
-        };
-        CliArgs {
-            command: Some(Command::Sessions(Sessions::Attach {
-                session_name: Some("attach-options".to_owned()),
-                create: true,
-                create_background: false,
-                index: None,
-                options,
-                force_run_commands: false,
-                token: None,
-                remember: false,
-                forget: false,
-                ca_cert: None,
-                insecure: false,
-            })),
-            ..Default::default()
-        }
-    }
-
-    fn effective_attach_options(cli: &CliArgs) -> Options {
-        let (_, _, config_options, _, config_options_without_layout) =
-            Setup::from_cli_args(cli).unwrap();
-        let attach_options = match &cli.command {
-            Some(Command::Sessions(Sessions::Attach { options, .. })) => options.as_deref(),
-            _ => None,
-        };
-        let effective = local_attach_config_options(config_options, attach_options);
-        let without_layout =
-            local_attach_config_options(config_options_without_layout, attach_options);
-        assert_eq!(effective.simplified_ui, without_layout.simplified_ui);
-        assert_eq!(effective.pane_frames, without_layout.pane_frames);
-        effective
-    }
-
-    #[test]
-    fn attach_simplified_ui_true_false_and_omitted_apply_once() {
-        assert_eq!(
-            effective_attach_options(&attach_cli(Some(true), None)).simplified_ui,
-            Some(true)
-        );
-        assert_eq!(
-            effective_attach_options(&attach_cli(Some(false), None)).simplified_ui,
-            Some(false)
-        );
-        let omitted = effective_attach_options(&attach_cli(None, None));
-        let (_, _, default_options, _, _) = Setup::from_cli_args(&CliArgs::default()).unwrap();
-        assert_eq!(omitted.simplified_ui, default_options.simplified_ui);
-
-        let once = effective_attach_options(&attach_cli(Some(true), None));
-        let xored = once.merge_from_cli(Options {
-            simplified_ui: Some(true),
-            ..Default::default()
-        });
-        assert_eq!(once.simplified_ui, Some(true));
-        assert_eq!(
-            xored.simplified_ui,
-            Some(false),
-            "a second merge_from_cli XORs explicit true to false"
-        );
-
-        assert_eq!(
-            effective_attach_options(&attach_cli(None, Some(true))).pane_frames,
-            Some(true)
-        );
-        assert_eq!(
-            effective_attach_options(&attach_cli(None, Some(false))).pane_frames,
-            Some(false)
-        );
-        let pane_once = effective_attach_options(&attach_cli(None, Some(true)));
-        let pane_xored = pane_once.merge_from_cli(Options {
-            pane_frames: Some(true),
-            ..Default::default()
-        });
-        assert_eq!(pane_xored.pane_frames, Some(false));
     }
 }
 
