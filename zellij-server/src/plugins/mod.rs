@@ -19,7 +19,6 @@ use std::{
 };
 use wasmi::Engine;
 
-use crate::panes::PaneId;
 use crate::route::{NotificationEnd, refuse_plugin_completion};
 use crate::screen::{DurableTabLayoutGeneration, LayoutPreparationCleanup, ScreenInstruction};
 use crate::session_layout_metadata::SessionLayoutMetadata;
@@ -28,6 +27,7 @@ use crate::{
     pty::{LayoutTransactionId, PtyInstruction},
     thread_bus::Bus,
 };
+use crate::{background_jobs::BackgroundJob, panes::PaneId};
 use zellij_utils::data::PaneRenderReport;
 use zellij_utils::input::layout::TabLayoutInfo;
 
@@ -2212,6 +2212,40 @@ pub(crate) fn plugin_thread_main(params: PluginThreadParams) -> Result<()> {
                 source_client_id,
                 mut message,
             } => {
+                // The undirected copy of this existing chrome message is
+                // native metadata, not a broadcast to other plugins.
+                if message.message_name == "vc_tab_command_label"
+                    && message.destination_plugin_id.is_none()
+                    && message.plugin_url.is_none()
+                {
+                    if wasm_bridge
+                        .run_plugin_of_plugin_id(source_plugin_id)
+                        .is_some_and(|run| {
+                            matches!(
+                                run.location.display().as_str(),
+                                "vc-frame:vc-tab-title" | "vc-frame:vc_tab_title"
+                            )
+                        })
+                        && let Some(payload) = message.message_payload.as_deref()
+                        && let Some((id, rest)) = payload.split_once('\n')
+                        && let Some((base, label)) = rest.split_once('\n')
+                        && let Ok(id) = id.parse::<usize>()
+                        && ((base.is_empty() && label.is_empty())
+                            || (!base.is_empty()
+                                && !label.is_empty()
+                                && label.len() <= 320
+                                && !label.chars().any(char::is_control)))
+                    {
+                        bus.senders.send_to_background_jobs(
+                            BackgroundJob::ReportTabDisplayLabel(
+                                id,
+                                base.to_owned(),
+                                (!label.is_empty()).then(|| label.to_owned()),
+                            ),
+                        )?;
+                    }
+                    continue;
+                }
                 let is_guest_command = message.message_name
                     == zellij_utils::workspace::VC_GUEST_SURFACE_MESSAGE
                     && !requires_guest_surface_publisher_route(&message);

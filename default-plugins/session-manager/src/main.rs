@@ -1657,6 +1657,13 @@ fn command_segment_ok(command: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')))
 }
 
+fn is_automatic_tab_name(name: &str, tab_id: usize) -> bool {
+    matches!(name, "Shell" | "shell")
+        || tab_id
+            .checked_add(1)
+            .is_some_and(|n| name == format!("Tab #{n}"))
+}
+
 fn format_process_tab_rail_entry(tab: &TabUiInfo, mode: RailWidthMode) -> String {
     format_process_tab_rail_entry_with_label(tab, mode, &tab.name, None)
 }
@@ -1697,6 +1704,15 @@ fn format_process_tab_rail_entry_with_label(
         // the six-column rail. Bell drops only its brackets here.
         return format!("   {focus}{}", status.map_or("", |(_, dense)| dense));
     }
+    // The same stable projection is present in the current session and peer
+    // snapshots. Never apply one computed over a prior manual tab name.
+    let shared_label = tab
+        .display_label
+        .as_deref()
+        .filter(|_| command_label.is_none() && name == tab.name);
+    let name = shared_label
+        .filter(|_| is_automatic_tab_name(name, tab.tab_id))
+        .unwrap_or(name);
     let tab_name = sanitize_display_label(name);
     let mut text = format!("   {focus} ");
     if let Some((status, _)) = status {
@@ -1706,6 +1722,7 @@ fn format_process_tab_rail_entry_with_label(
     text.push_str(&tab_name);
     if let Some(process_label) = command_label
         .map(|(label, _)| label)
+        .or_else(|| shared_label.map(|_| name))
         .or_else(|| tab.primary_process_label())
     {
         let process_label = stable_process_label(process_label);
@@ -2535,11 +2552,7 @@ impl State {
                 // A manual rename wins over a label computed for an old base.
                 .filter(|(base, _, _)| base == &own.name)
                 .map(|(_, label, announced)| (label.as_str(), *announced));
-            let automatic = matches!(own.name.as_str(), "Shell" | "shell")
-                || own
-                    .tab_id
-                    .checked_add(1)
-                    .is_some_and(|n| own.name == format!("Tab #{n}"));
+            let automatic = is_automatic_tab_name(&own.name, own.tab_id);
             // Manual tab text stays primary and exact. Reuse the native
             // activity bit without appending provider or conversation prose.
             let command_label = command_label.map(|(label, announced)| {
@@ -2765,6 +2778,7 @@ impl State {
             let mut text = Text::new(fitted.clone());
             // Rows already on the block tint need a hover of their own.
             let mut on_block_tint = false;
+            let mut focused_tab = false;
             match rail_row.kind {
                 SessionRailRowKind::HostTitle => {
                     if mode != RailWidthMode::Dense {
@@ -2824,6 +2838,7 @@ impl State {
                         .get(session_index)
                         .is_some_and(|session| session.is_current_session);
                     let is_active_tab_row = fitted.chars().nth(3) == Some('◉');
+                    focused_tab = in_current_session && is_active_tab_row;
                     if cols >= 4 {
                         // Active tab dot gets the accent, idle dot stays dim;
                         // the trailing "· command +N" diagnostics dim away so
@@ -2862,6 +2877,10 @@ impl State {
             // OS hover: same highlight language for sessions, live tabs, drawers.
             if self.rail_hover_row == Some(row) {
                 text = rail_hover_text(&fitted, text, on_block_tint);
+            }
+            // Hover can rebuild Text, so set the tab weight after it.
+            if matches!(rail_row.kind, SessionRailRowKind::LiveProcess { .. }) && !focused_tab {
+                text = text.unbold_all();
             }
             // Every data row is clickable; header (row 0) never enters the map.
             let target = rail_row_click_target(&rail_row.kind);
@@ -6379,6 +6398,39 @@ mod rail_tests {
                 .as_deref()
                 .unwrap()
                 .contains("lifetime is unavailable")
+        );
+    }
+
+    #[test]
+    fn rail_keeps_the_published_tab_name_when_viewed_from_a_peer() {
+        let mut shell = TabUiInfo::for_rail_test("Shell", true, "terminal", 1);
+        shell.display_label = Some("codex · Przegląd".into());
+        assert_eq!(
+            format_process_tab_rail_entry(&shell, RailWidthMode::Wide),
+            format_process_tab_rail_entry_with_label(
+                &shell,
+                RailWidthMode::Wide,
+                "codex · Przegląd",
+                Some(("codex · Przegląd", None)),
+            )
+        );
+        assert_eq!(
+            format_process_tab_rail_entry(&shell, RailWidthMode::Wide),
+            "   ◉ codex · Przegląd"
+        );
+        shell.name = "Moja karta".into();
+        assert_eq!(
+            format_process_tab_rail_entry(&shell, RailWidthMode::Wide),
+            "   ◉ Moja karta"
+        );
+        assert_eq!(
+            format_process_tab_rail_entry_with_label(
+                &shell,
+                RailWidthMode::Wide,
+                "Nowa nazwa",
+                None,
+            ),
+            "   ◉ Nowa nazwa · terminal"
         );
     }
 

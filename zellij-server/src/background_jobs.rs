@@ -53,6 +53,7 @@ pub enum BackgroundJob {
     ReportSessionInfo(String, SessionInfo, bool),    // String - session name, resurrection intent
     ReportPluginList(BTreeMap<PluginId, RunPlugin>), // String - session name
     ReportLayoutInfo(SessionLayoutSnapshot),
+    ReportTabDisplayLabel(usize, String, Option<String>),
     ReadAllSessionInfosOnMachine,
     RunCommand(
         PluginId,
@@ -170,6 +171,7 @@ impl From<&BackgroundJob> for BackgroundJobContext {
             BackgroundJob::ReadAllSessionInfosOnMachine => BackgroundJobContext::ListWebSessions,
             BackgroundJob::RunCommand(..) => BackgroundJobContext::RunCommand,
             BackgroundJob::WebRequest(..) => BackgroundJobContext::WebRequest,
+            BackgroundJob::ReportTabDisplayLabel(..) => BackgroundJobContext::ReportTabDisplayLabel,
             BackgroundJob::ReportPluginList(..) => BackgroundJobContext::ReportPluginList,
             BackgroundJob::RenderToClients => BackgroundJobContext::ReportPluginList,
             BackgroundJob::HighlightPanesWithMessage(..) => {
@@ -314,10 +316,33 @@ pub(crate) fn background_jobs_main(
                     loading_plugin.store(false, Ordering::SeqCst);
                 }
             },
-            BackgroundJob::ReportSessionInfo(session_name, session_info, is_resurrection) => {
+            BackgroundJob::ReportSessionInfo(session_name, mut session_info, is_resurrection) => {
                 *current_session_name.lock().unwrap() = session_name;
-                *current_session_info.lock().unwrap() = session_info;
+                let mut current = current_session_info.lock().unwrap();
+                // Screen reports the native tab inventory independently of
+                // the producer. Carry over its display label only while the
+                // same tab still has the same underlying name.
+                if current.session_incarnation == session_info.session_incarnation {
+                    for tab in &mut session_info.tabs {
+                        if let Some(previous) = current.tabs.iter().find(|previous| {
+                            previous.tab_id == tab.tab_id && previous.name == tab.name
+                        }) {
+                            tab.display_label.clone_from(&previous.display_label);
+                        }
+                    }
+                }
+                *current = session_info;
                 current_session_is_resurrection.store(is_resurrection, Ordering::SeqCst);
+            },
+            BackgroundJob::ReportTabDisplayLabel(tab_id, base, label) => {
+                let mut current = current_session_info.lock().unwrap();
+                if let Some(tab) = current
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.tab_id == tab_id && (label.is_none() || tab.name == base))
+                {
+                    tab.display_label = label;
+                }
             },
             BackgroundJob::ReportPluginList(plugin_list) => {
                 *current_session_plugin_list.lock().unwrap() = plugin_list;
