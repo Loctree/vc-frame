@@ -6,8 +6,8 @@ expression: fake_document.to_string()
  
 // Use a simplified UI without special fonts (arrow glyphs)
 // Options:
-//   - true
-//   - false (Default)
+//   - true (Default)
+//   - false
 // 
 simplified_ui true
  
@@ -18,8 +18,8 @@ simplified_ui true
 // 
 // osc8_hyperlinks true
  
-// Choose the theme that is specified in the themes section.
-// Default: default
+// Choose a bundled theme or a theme defined in the themes section.
+// Default: monochrome
 // 
 theme "dracula"
  

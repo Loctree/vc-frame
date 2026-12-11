@@ -7,7 +7,9 @@ Options {
     simplified_ui: Some(
         true,
     ),
-    theme: None,
+    theme: Some(
+        "monochrome",
+    ),
     theme_dark: None,
     theme_light: None,
     default_mode: None,
