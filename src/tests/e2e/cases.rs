@@ -589,9 +589,7 @@ fn floating_panes_keybinds_resolved(snapshot: &str) -> bool {
 fn resurrected_session_ready(remote_terminal: &RemoteTerminal) -> bool {
     remote_terminal.status_bar_appears()
         && remote_terminal.tab_bar_appears()
-        && remote_terminal.snapshot_contains("(FLOATING PANES VISIBLE)")
-        && remote_terminal.snapshot_contains(RESOLVED_FLOATING_PANES_HIDE)
-        && !remote_terminal.snapshot_contains(UNRESOLVED_FLOATING_PANES_HIDE)
+        && floating_panes_keybinds_resolved(&remote_terminal.current_snapshot())
 }
 
 /// Compact-bar current-input-mode slot. Watcher final visual is pane contents
@@ -601,7 +599,10 @@ const WATCHER_LOCKED_MODE_SLOT: &str = "⎮  ⚿ L   ◉";
 const WATCHER_NORMAL_MODE_SLOT: &str = "⎮  ▷ N   ◉";
 
 fn normalize_watcher_current_input_mode(snapshot: String) -> String {
-    snapshot.replace(WATCHER_NORMAL_MODE_SLOT, WATCHER_LOCKED_MODE_SLOT)
+    let header_end = snapshot.find('\n').unwrap_or(snapshot.len());
+    let (header, pane_content) = snapshot.split_at(header_end);
+    let header = header.replace(WATCHER_NORMAL_MODE_SLOT, WATCHER_LOCKED_MODE_SLOT);
+    format!("{header}{pane_content}")
 }
 
 fn normalize_mirrored_guide_content(snapshot: String) -> String {
@@ -855,6 +856,11 @@ fn watcher_final_snapshot_normalizes_only_normal_and_locked_mode() {
         locked
     );
     assert_eq!(normalize_watcher_current_input_mode(pane.to_owned()), pane);
+    let header_and_pane = format!("{normal}\n{normal}");
+    assert_eq!(
+        normalize_watcher_current_input_mode(header_and_pane),
+        format!("{locked}\n{normal}")
+    );
 }
 
 // All the E2E tests are marked as "ignored" so that they can be run separately from the normal
