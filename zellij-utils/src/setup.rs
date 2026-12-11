@@ -809,7 +809,7 @@ fn merge_attach_command_options(
 #[cfg(test)]
 mod setup_test {
     use super::Setup;
-    use crate::cli::{CliArgs, CliOptions, Command, Sessions};
+    use crate::cli::{CliArgs, CliOptions, Command, SessionCommand, Sessions};
     use crate::data::LayoutInfo;
     use crate::input::config::Config;
     use crate::input::layout::{Layout, Run};
@@ -819,12 +819,31 @@ mod setup_test {
     use std::path::{Path, PathBuf};
 
     fn attach_command(session_name: &str, create: bool, create_background: bool) -> Command {
+        attach_command_with_options(session_name, create, create_background, None, None)
+    }
+
+    fn attach_command_with_options(
+        session_name: &str,
+        create: bool,
+        create_background: bool,
+        simplified_ui: Option<bool>,
+        pane_frames: Option<bool>,
+    ) -> Command {
+        let options = if simplified_ui.is_some() || pane_frames.is_some() {
+            Some(Box::new(SessionCommand::Options(Options {
+                simplified_ui,
+                pane_frames,
+                ..Default::default()
+            })))
+        } else {
+            None
+        };
         Command::Sessions(Sessions::Attach {
             session_name: Some(session_name.to_owned()),
             create,
             create_background,
             index: None,
-            options: None,
+            options,
             force_run_commands: false,
             token: None,
             remember: false,
@@ -1342,6 +1361,67 @@ mod setup_test {
             },
             other => panic!("guest create must keep the configured layout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn attach_cli_simplified_ui_true_false_and_omitted_apply_once() {
+        let isolated = IsolatedLayoutDir::new("attach-simplified-ui");
+        isolated.write_config("simplified_ui false\n");
+
+        let (_, _, options, _, options_without_layout) = Setup::from_cli_args(&isolated.cli(Some(
+            attach_command_with_options("cli-true", true, false, Some(true), None),
+        )))
+        .unwrap();
+        assert_eq!(options.simplified_ui, Some(true));
+        assert_eq!(options_without_layout.simplified_ui, Some(true));
+        assert_eq!(
+            options
+                .merge_from_cli(Options {
+                    simplified_ui: Some(true),
+                    ..Default::default()
+                })
+                .simplified_ui,
+            Some(false),
+            "a second merge_from_cli XORs explicit true to false"
+        );
+
+        let (_, _, options, _, _) = Setup::from_cli_args(&isolated.cli(Some(
+            attach_command_with_options("cli-false", true, false, Some(false), None),
+        )))
+        .unwrap();
+        assert_eq!(options.simplified_ui, Some(false));
+
+        let (_, _, options, _, _) =
+            Setup::from_cli_args(&isolated.cli(Some(attach_command("cli-omitted", true, false))))
+                .unwrap();
+        assert_eq!(options.simplified_ui, Some(false));
+
+        let clean = IsolatedLayoutDir::new("attach-simplified-ui-clean");
+        clean.write_config("// no simplified_ui\n");
+        let (_, _, options, _, _) = Setup::from_cli_args(&clean.cli(Some(
+            attach_command_with_options("clean-true", true, false, Some(true), None),
+        )))
+        .unwrap();
+        assert_eq!(options.simplified_ui, Some(true));
+        let (_, _, options, _, _) =
+            Setup::from_cli_args(&clean.cli(Some(attach_command("clean-omitted", true, false))))
+                .unwrap();
+        assert_eq!(
+            options.simplified_ui,
+            Some(true),
+            "omitted attach options keep the default simplified_ui"
+        );
+
+        let (_, _, options, _, _) = Setup::from_cli_args(&clean.cli(Some(
+            attach_command_with_options("pane-true", true, false, None, Some(true)),
+        )))
+        .unwrap();
+        assert_eq!(options.pane_frames, Some(true));
+        let (_, _, options, _, _) = Setup::from_cli_args(&clean.cli(Some(
+            attach_command_with_options("pane-false", true, false, None, Some(false)),
+        )))
+        .unwrap();
+        assert_eq!(options.pane_frames, Some(false));
     }
 
     #[test]
