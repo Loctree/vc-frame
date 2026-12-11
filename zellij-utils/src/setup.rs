@@ -809,7 +809,7 @@ fn merge_attach_command_options(
 #[cfg(test)]
 mod setup_test {
     use super::Setup;
-    use crate::cli::{CliArgs, CliOptions, Command, Sessions};
+    use crate::cli::{CliArgs, CliOptions, Command, SessionCommand, Sessions};
     use crate::data::LayoutInfo;
     use crate::input::config::Config;
     use crate::input::layout::{Layout, Run};
@@ -825,6 +825,25 @@ mod setup_test {
             create_background,
             index: None,
             options: None,
+            force_run_commands: false,
+            token: None,
+            remember: false,
+            forget: false,
+            ca_cert: None,
+            insecure: false,
+        })
+    }
+
+    fn attach_with_simplified_ui(session_name: &str, simplified_ui: bool) -> Command {
+        Command::Sessions(Sessions::Attach {
+            session_name: Some(session_name.to_owned()),
+            create: true,
+            create_background: false,
+            index: None,
+            options: Some(Box::new(SessionCommand::Options(Options {
+                simplified_ui: Some(simplified_ui),
+                ..Default::default()
+            }))),
             force_run_commands: false,
             token: None,
             remember: false,
@@ -1342,6 +1361,31 @@ mod setup_test {
             },
             other => panic!("guest create must keep the configured layout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn attach_cli_simplified_ui_true_false_and_omitted_apply_once() {
+        let isolated = IsolatedLayoutDir::new("attach-simplified-ui");
+        isolated.write_config("// omitted inherit the embedded default Some(true)\n");
+        let effective = |command: Command| {
+            Setup::from_cli_args(&isolated.cli(Some(command)))
+                .unwrap()
+                .2
+                .simplified_ui
+        };
+        assert_eq!(
+            effective(attach_with_simplified_ui("cli-true", true)),
+            Some(true)
+        );
+        assert_eq!(
+            effective(attach_with_simplified_ui("cli-false", false)),
+            Some(false)
+        );
+        assert_eq!(
+            effective(attach_command("cli-omitted", true, false)),
+            Some(true),
+            "omitted attach options inherit the embedded default"
+        );
     }
 
     #[test]
