@@ -246,30 +246,35 @@ pub fn voc_chip_missing_binary_keeps_a_readable_host_pane() {
 // what we do here is adjust snapshots for various race conditions that should hopefully be
 // temporary until we can fix them - when adding stuff here, please add a detailed comment
 // explaining the race condition and what needs to be done to solve it
-/// ` BASE ` is the swap-layout ribbon. On the tab bar it replaces trailing
-/// spaces after the plugins load. Put the spaces back when nothing follows it.
+/// ` BASE ` (Powerline) or trailing ` BASE` (flat chrome) is the swap-layout
+/// ribbon. On the tab bar it replaces trailing spaces after the plugins load.
+/// Put the spaces back when nothing follows it. Longest marker first so a
+/// Powerline ribbon is not mistaken for its inner ` BASE`.
 fn blank_inline_base_ribbon(snapshot: &str) -> String {
-    let marker = " BASE ";
+    let markers = [" BASE ", " BASE"];
     let ends_with_newline = snapshot.ends_with('\n');
     let mut lines = snapshot
         .lines()
         .map(|line| {
-            let Some(start) = line.rfind(marker) else {
-                return line.to_owned();
-            };
-            if !line[start + marker.len()..]
-                .chars()
-                .all(|character| character == ' ')
-            {
-                return line.to_owned();
+            for marker in markers {
+                let Some(start) = line.rfind(marker) else {
+                    continue;
+                };
+                if !line[start + marker.len()..]
+                    .chars()
+                    .all(|character| character == ' ')
+                {
+                    continue;
+                }
+                let char_start = line[..start].chars().count();
+                let width = marker.chars().count();
+                let mut chars: Vec<char> = line.chars().collect();
+                for slot in chars.iter_mut().skip(char_start).take(width) {
+                    *slot = ' ';
+                }
+                return chars.into_iter().collect();
             }
-            let char_start = line[..start].chars().count();
-            let width = marker.chars().count();
-            let mut chars: Vec<char> = line.chars().collect();
-            for slot in chars.iter_mut().skip(char_start).take(width) {
-                *slot = ' ';
-            }
-            chars.into_iter().collect()
+            line.to_owned()
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -433,6 +438,12 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     let base_replace = Regex::new(r"Alt <\[\]>  BASE \s*\n").unwrap();
     let base_replace_tmux_mode_1 = Regex::new(r"Alt \[\|SPACE\|Alt \]  BASE \s*\n").unwrap();
     let base_replace_tmux_mode_2 = Regex::new(r"Alt \[\|Alt \]\|SPACE  BASE \s*\n").unwrap();
+    // Flat chrome (Maciej 2026-12-11 ch6:5281) paints the same race without
+    // Powerline. Keep the width-losing strip so committed snapshots that
+    // already dropped those columns still match.
+    let base_replace_flat = Regex::new(r"  Alt <\[\]>  BASE\s*\n").unwrap();
+    let base_replace_tmux_mode_1_flat = Regex::new(r"  Alt \[\|SPACE\|Alt \]  BASE\s*\n").unwrap();
+    let base_replace_tmux_mode_2_flat = Regex::new(r"  Alt \[\|Alt \]\|SPACE  BASE\s*\n").unwrap();
     let eol_arrow_replace = Regex::new(r"\s*\n").unwrap();
     // Right-edge fleet/host cockpit is non-deterministic across CI hosts
     // (LIVE count, CPU%, MEM, DISK free, HEALTH). Strip it so chrome diffs
@@ -467,6 +478,13 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
         .replace_all(&snapshot, "\n")
         .to_string();
     let snapshot = base_replace_tmux_mode_2
+        .replace_all(&snapshot, "\n")
+        .to_string();
+    let snapshot = base_replace_flat.replace_all(&snapshot, "\n").to_string();
+    let snapshot = base_replace_tmux_mode_1_flat
+        .replace_all(&snapshot, "\n")
+        .to_string();
+    let snapshot = base_replace_tmux_mode_2_flat
         .replace_all(&snapshot, "\n")
         .to_string();
     // The tab bar paints the same BASE swap-layout ribbon on the right of the
@@ -642,9 +660,30 @@ fn snapshot_normalization_ignores_late_base_swap_ribbon() {
 }
 
 #[test]
+fn snapshot_normalization_ignores_flat_base_swap_ribbon() {
+    // CI job 149912385719 focus_pane_with_mouse first line (legacy width vs
+    // flat race). The width-losing strip must map them onto each other.
+    let pending = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                \n";
+    let landed = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                  Alt <[]>  BASE  \n";
+    let pending_n = account_for_races_in_snapshot(pending.to_owned());
+    let landed_n = account_for_races_in_snapshot(landed.to_owned());
+    assert_eq!(pending_n, landed_n);
+    assert!(!pending_n.contains("BASE"));
+    assert!(!pending_n.contains("Alt <[]>"));
+    // Same-width inline BASE (bracketed_paste): blank in place, keep 120 cols.
+    let pending_120 = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                                  \n";
+    let landed_120 = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                            BASE  \n";
+    let pending_120_n = account_for_races_in_snapshot(pending_120.to_owned());
+    let landed_120_n = account_for_races_in_snapshot(landed_120.to_owned());
+    assert_eq!(pending_120_n, landed_120_n);
+    assert_eq!(pending_120_n.trim_end_matches('\n').chars().count(), 120);
+    assert!(!pending_120_n.contains("BASE"));
+}
+
+#[test]
 fn snapshot_normalization_ignores_launchpad_chip_and_workspace_row() {
-    let launchpad = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Launchpad  x +2 + Tab         Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
-    let canonical = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Tab #1  x +2 + Tab            Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
+    let launchpad = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Launchpad  x +2 + Tab           Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
+    let canonical = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Tab #1  x +2 + Tab              Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
     assert_eq!(
         account_for_races_in_snapshot(launchpad.to_owned()),
         account_for_races_in_snapshot(canonical.to_owned())
