@@ -633,6 +633,7 @@ pub enum BackgroundJobContext {
     AnimatePluginLoading,
     StopPluginLoadingAnimation,
     ReportSessionInfo,
+    ReportTabDisplayLabel,
     ReportLayoutInfo,
     RunCommand,
     WebRequest,

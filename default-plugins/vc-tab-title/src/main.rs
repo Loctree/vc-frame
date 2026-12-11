@@ -63,6 +63,7 @@ struct State {
     /// Last display projection (stored name, label) per tab id — never
     /// ownership of a stored tab or pane name.
     auto_labels: HashMap<usize, (String, String)>,
+    shared_labels: HashMap<usize, String>,
     /// Projections waiting out the debounce window, with the clock value at
     /// which each was first wanted.
     pending: HashMap<usize, ((String, String), f64)>,
@@ -97,6 +98,8 @@ impl ZellijPlugin for State {
                     );
                 }
                 self.auto_labels
+                    .retain(|id, _| tabs.iter().any(|t| t.tab_id == *id));
+                self.shared_labels
                     .retain(|id, _| tabs.iter().any(|t| t.tab_id == *id));
                 self.pending
                     .retain(|id, _| tabs.iter().any(|t| t.tab_id == *id));
@@ -235,16 +238,32 @@ impl State {
         }
     }
 
-    fn publish_label(&self, tab_id: usize, base: &str, label: &str) {
+    fn publish_label(&mut self, tab_id: usize, base: &str, label: &str) {
         for bar in &self.compact_bars {
             send_label(*bar, tab_id, base, label);
         }
+        let stable_label = label
+            .strip_prefix(|c: char| ('\u{2801}'..='\u{28ff}').contains(&c))
+            .and_then(|rest| rest.strip_prefix(' '))
+            .unwrap_or(label);
+        // The shared session metadata carries a stable name, never the animation.
+        let payload = format!("{tab_id}\n{base}\n{stable_label}");
+        if stable_label.is_empty() {
+            self.shared_labels.remove(&tab_id);
+        } else if self.shared_labels.get(&tab_id) == Some(&payload) {
+            return;
+        } else {
+            self.shared_labels.insert(tab_id, payload.clone());
+        }
+        pipe_message_to_plugin(MessageToPlugin::new(DISPLAY_LABEL_MESSAGE).with_payload(payload));
     }
 
     /// Re-send one applied projection with its current activity frame.
-    fn publish(&self, tab_id: usize) {
+    fn publish(&mut self, tab_id: usize) {
         if let Some((base, label)) = self.auto_labels.get(&tab_id) {
-            self.publish_label(tab_id, base, &self.display_label(tab_id, label));
+            let base = base.clone();
+            let label = self.display_label(tab_id, label);
+            self.publish_label(tab_id, &base, &label);
         }
     }
 
