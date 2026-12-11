@@ -152,6 +152,7 @@ fn friendly_session_title(name: &str) -> String {
 pub struct TabUiInfo {
     pub tab_id: usize,
     pub name: String,
+    pub display_label: Option<String>,
     pub panes: Vec<PaneUiInfo>,
     pub position: usize,
     pub is_active: bool,
@@ -209,6 +210,7 @@ impl TabUiInfo {
         TabUiInfo {
             tab_id: tab_info.tab_id,
             name: tab_info.name.clone(),
+            display_label: tab_info.display_label.clone(),
             panes,
             position: tab_info.position,
             is_active: tab_info.active,
@@ -274,6 +276,7 @@ impl TabUiInfo {
         Self {
             tab_id: 0,
             name: name.to_owned(),
+            display_label: None,
             panes: vec![],
             position: 0,
             is_active,
