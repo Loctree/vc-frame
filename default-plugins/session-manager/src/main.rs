@@ -1370,13 +1370,13 @@ fn format_session_rail_entry(
         // the fisheye carries the state — no name to shred.
         return format!("{:02} {}", ordinal, status);
     }
-    // Sanitize the name *before* pad/fit so control bytes and multi-space
-    // runs cannot change display width frame-to-frame (rail flicker).
+    // Match the session names in `vc-frame ls`. Presentation titles can be
+    // shared by multiple sessions, including peers with the same host role.
     format!(
         "{:02} {} {}",
         ordinal,
         status,
-        sanitize_display_label(&session.title)
+        sanitize_display_label(&session.name)
     )
 }
 
@@ -2700,7 +2700,7 @@ impl State {
             .session_ui_infos
             .iter()
             .find(|s| s.is_current_session)
-            .map(|s| s.title.as_str());
+            .map(|s| s.name.as_str());
         // Anchor offset only exists in Wide — the other modes drop the name.
         let anchor_start = format!("SESSIONS {}", session_count).width() + 3; // " · "
         let header_text = rail_header_with_truth(
@@ -4820,8 +4820,8 @@ mod rail_tests {
         assert!(state.sessions.session_ui_infos[0].is_current_session);
         assert!(!state.sessions.session_ui_infos[1].is_current_session);
         let rows = state.session_rail_rows(RailWidthMode::Wide);
-        assert_eq!(rows[0].text, "00 ◉ Operator Frame");
-        assert_eq!(rows[6].text, "01 ○ Workspace A");
+        assert_eq!(rows[0].text, "00 ◉ operator-runtime-id");
+        assert_eq!(rows[6].text, "01 ○ workspace-a");
         assert!(
             !rows.iter().any(|row| row.kind.is_host_section()),
             "Operator and project sessions share the same rail block model"
@@ -5273,7 +5273,7 @@ mod rail_tests {
     }
 
     #[test]
-    fn canonical_operator_session_title_overlays_raw_session_identity() {
+    fn run_title_keeps_the_session_name_in_the_rail() {
         let run = agent_run(
             r#"{"run_id":"impl-raw","operator_session":"fux-impl-raw","repo":"vc-frame","task_title":"FUX"}"#,
         );
@@ -5283,7 +5283,23 @@ mod rail_tests {
         assert_eq!(sessions[0].title, "vc-frame · FUX");
         assert_eq!(
             format_session_rail_entry(&sessions[0], 1, RailWidthMode::Wide),
-            "01 ◉ vc-frame · FUX"
+            "01 ◉ fux-impl-raw"
+        );
+    }
+
+    #[test]
+    fn role_marked_peers_keep_their_own_session_names_in_the_rail() {
+        let sessions = ["centrala", "vc-frame", "lbrx-services"].map(|name| {
+            let mut peer = operator_session_info(name == "vc-frame");
+            peer.name = name.into();
+            peer.tabs.clear();
+            SessionUiInfo::from_session_info(&peer)
+        });
+        assert!(sessions.iter().all(|peer| peer.title == "Operator Frame"));
+        let rows = session_rail_session_rows(&sessions, RailWidthMode::Wide);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            ["00 ○ centrala", "01 ◉ vc-frame", "02 ○ lbrx-services"]
         );
     }
 
@@ -5839,13 +5855,10 @@ mod rail_tests {
     fn format_session_rail_entry_sanitizes_name_for_stable_columns() {
         let mut session = session("alpha", true);
         session.name = "alpha\nbeta".to_owned();
-        let text = format_session_rail_entry(&session, 1, RailWidthMode::Wide);
-        assert!(!text.contains('\n'));
-        assert!(
-            text.contains("alpha beta") || text.contains("alphabeta") || text.contains("alpha")
+        assert_eq!(
+            format_session_rail_entry(&session, 1, RailWidthMode::Wide),
+            "01 ◉ alpha beta"
         );
-        // After sanitize newline becomes space collapse → "alpha beta"
-        assert_eq!(sanitize_display_label("alpha\nbeta"), "alpha beta");
     }
 
     #[test]
