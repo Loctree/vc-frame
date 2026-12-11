@@ -574,6 +574,36 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     snapshot
 }
 
+/// Default hide-shortcut paint once status-bar keybinds have published.
+/// `floating_panes_are_visible` falls back to `?, <?>` while `ModeInfo`
+/// keybinds are still empty.
+const RESOLVED_FLOATING_PANES_HIDE: &str = "Press Ctrl p, <w> to hide.";
+const UNRESOLVED_FLOATING_PANES_HIDE: &str = "Press ?, <?> to hide.";
+
+fn floating_panes_keybinds_resolved(snapshot: &str) -> bool {
+    snapshot.contains("(FLOATING PANES VISIBLE)")
+        && snapshot.contains(RESOLVED_FLOATING_PANES_HIDE)
+        && !snapshot.contains(UNRESOLVED_FLOATING_PANES_HIDE)
+}
+
+fn resurrected_session_ready(remote_terminal: &RemoteTerminal) -> bool {
+    remote_terminal.status_bar_appears()
+        && remote_terminal.tab_bar_appears()
+        && remote_terminal.snapshot_contains("(FLOATING PANES VISIBLE)")
+        && remote_terminal.snapshot_contains(RESOLVED_FLOATING_PANES_HIDE)
+        && !remote_terminal.snapshot_contains(UNRESOLVED_FLOATING_PANES_HIDE)
+}
+
+/// Compact-bar current-input-mode slot. Watcher final visual is pane contents
+/// plus already-asserted read-only steps; after the controlling client
+/// detaches and reattaches this slot races between locked and normal.
+const WATCHER_LOCKED_MODE_SLOT: &str = "⎮  ⚿ L   ◉";
+const WATCHER_NORMAL_MODE_SLOT: &str = "⎮  ▷ N   ◉";
+
+fn normalize_watcher_current_input_mode(snapshot: String) -> String {
+    snapshot.replace(WATCHER_NORMAL_MODE_SLOT, WATCHER_LOCKED_MODE_SLOT)
+}
+
 fn normalize_mirrored_guide_content(snapshot: String) -> String {
     let guide_progress = Regex::new(r" \d+/\d+ ").unwrap();
     // Mode is client-local: the client that issued the split can still paint
@@ -796,6 +826,35 @@ fn mirrored_snapshot_normalization_ignores_client_local_mode() {
         normalize_mirrored_guide_content(normal.to_owned()),
         normalize_mirrored_guide_content(pane.to_owned())
     );
+}
+
+#[test]
+fn resurrected_floating_panes_wait_rejects_unresolved_keybind_placeholder() {
+    // Exact CI job 150034652128 / PR #32 footer paints.
+    let resolved = "STATUS\n (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.\n";
+    let pending = "STATUS\n (FLOATING PANES VISIBLE): Press ?, <?> to hide.\n";
+    assert!(floating_panes_keybinds_resolved(resolved));
+    assert!(!floating_panes_keybinds_resolved(pending));
+    assert!(!floating_panes_keybinds_resolved(
+        "(FLOATING PANES VISIBLE) still loading"
+    ));
+}
+
+#[test]
+fn watcher_final_snapshot_normalizes_only_normal_and_locked_mode() {
+    // Exact CI job 150034652128 watcher-2 first lines.
+    let locked = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ⚿ L   ◉ Launchpad [ ] x +2 + Tab        Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa ";
+    let normal = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Launchpad [ ] x +2 + Tab        Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa ";
+    let pane = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ◫ P   ◉ Launchpad [ ] x +2 + Tab        Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa ";
+    assert_eq!(
+        normalize_watcher_current_input_mode(normal.to_owned()),
+        locked
+    );
+    assert_eq!(
+        normalize_watcher_current_input_mode(locked.to_owned()),
+        locked
+    );
+    assert_eq!(normalize_watcher_current_input_mode(pane.to_owned()), pane);
 }
 
 // All the E2E tests are marked as "ignored" so that they can be run separately from the normal
@@ -1918,9 +1977,7 @@ pub fn quit_and_resurrect_session() {
         let last_snapshot = runner.take_snapshot_after(Step {
             name: "Wait for session to be resurrected",
             instruction: |remote_terminal: RemoteTerminal| -> bool {
-                remote_terminal.snapshot_contains("(FLOATING PANES VISIBLE)")
-                    && remote_terminal.status_bar_appears()
-                    && remote_terminal.tab_bar_appears()
+                resurrected_session_ready(&remote_terminal)
             },
         });
         if runner.test_timed_out && test_attempts > 0 {
@@ -1978,9 +2035,7 @@ pub fn quit_and_resurrect_session_with_viewport_serialization() {
         let last_snapshot = runner.take_snapshot_after(Step {
             name: "Wait for session to be resurrected",
             instruction: |remote_terminal: RemoteTerminal| -> bool {
-                remote_terminal.snapshot_contains("(FLOATING PANES VISIBLE)")
-                    && remote_terminal.status_bar_appears()
-                    && remote_terminal.tab_bar_appears()
+                resurrected_session_ready(&remote_terminal)
             },
         });
         if runner.test_timed_out && test_attempts > 0 {
@@ -3621,7 +3676,8 @@ pub fn watcher_client_functionality() {
     };
 
     let main_client_snapshot = account_for_races_in_snapshot(main_client_snapshot);
-    let watcher_snapshot = account_for_races_in_snapshot(watcher_snapshot);
+    let watcher_snapshot =
+        normalize_watcher_current_input_mode(account_for_races_in_snapshot(watcher_snapshot));
     assert_snapshot!(main_client_snapshot);
     assert_snapshot!(watcher_snapshot);
 }
