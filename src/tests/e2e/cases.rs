@@ -438,8 +438,8 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     let base_replace = Regex::new(r"Alt <\[\]>  BASE \s*\n").unwrap();
     let base_replace_tmux_mode_1 = Regex::new(r"Alt \[\|SPACE\|Alt \]  BASE \s*\n").unwrap();
     let base_replace_tmux_mode_2 = Regex::new(r"Alt \[\|Alt \]\|SPACE  BASE \s*\n").unwrap();
-    // Flat chrome (Maciej 2026-12-11 ch6:5281) paints the same race without
-    // Powerline. Keep the width-losing strip so committed snapshots that
+    // Flat chrome paints the same race without Powerline. Keep the
+    // width-losing strip so committed snapshots that
     // already dropped those columns still match.
     let base_replace_flat = Regex::new(r"  Alt <\[\]>  BASE\s*\n").unwrap();
     let base_replace_tmux_mode_1_flat = Regex::new(r"  Alt \[\|SPACE\|Alt \]  BASE\s*\n").unwrap();
