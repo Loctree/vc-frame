@@ -785,6 +785,31 @@ mod config_test {
     }
 
     #[test]
+    fn standalone_chrome_defaults_apply_unless_overridden() {
+        let directory = tempdir().unwrap();
+        let config_path = directory.path().join(DEFAULT_CONFIG_FILE_NAME);
+        let args = CliArgs {
+            config_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        let clean = Config::try_from(&args).unwrap().options;
+        assert_eq!(clean.simplified_ui, Some(true));
+        assert_eq!(clean.theme.as_deref(), Some("monochrome"));
+
+        std::fs::write(&config_path, "pane_frames false\n").unwrap();
+        let legacy = Config::try_from(&args).unwrap().options;
+        assert_eq!(legacy.simplified_ui, clean.simplified_ui);
+        assert_eq!(legacy.theme, clean.theme);
+        assert_eq!(legacy.pane_frames, Some(false));
+
+        std::fs::write(config_path, "simplified_ui false\ntheme \"dracula\"\n").unwrap();
+        let customized = Config::try_from(&args).unwrap().options;
+        assert_eq!(customized.simplified_ui, Some(false));
+        assert_eq!(customized.theme.as_deref(), Some("dracula"));
+    }
+
+    #[test]
     fn try_from_cli_args_default() {
         let opts = CliArgs::default();
         let result = Config::try_from(&opts);

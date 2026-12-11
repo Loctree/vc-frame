@@ -401,12 +401,9 @@ load_plugins {
 //
 // on_force_close "quit"
 
-//  Send a request for a simplified ui (without arrow fonts) to plugins
-//  Options:
-//    - true
-//    - false (Default)
-//
-// simplified_ui true
+// Use flat separators in the built-in chrome. Set this to false to opt into
+// Powerline arrows.
+simplified_ui true
 
 // Choose the path to the default shell that zellij will use for opening new panes
 // Default: $SHELL
@@ -474,10 +471,8 @@ load_plugins {
 //     }
 // }
 
-// Choose the theme that is specified in the themes section.
-// Default: built-in grayscale vc-frame styling
-//
-// theme "default"
+// Use the bundled Vibecrafted palette unless a theme is selected explicitly.
+theme "monochrome"
 
 // The name of the default layout to load on startup
 // (Requires restart)
