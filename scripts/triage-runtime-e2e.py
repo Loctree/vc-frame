@@ -1261,6 +1261,54 @@ def query_session_until_stable(
     raise AssertionError(f"session {session!r} query did not stabilize")
 
 
+def session_inventory_until_coherent(
+    binary: pathlib.Path,
+    env: dict[str, str],
+    session_state: dict[str, object],
+    *,
+    timeout: float = 5,
+) -> dict[str, Literal["live", "exited"]]:
+    """Retry one-shot list-sessions until live membership matches proven sessions.
+
+    Extra inventory names stay in the returned mapping so unexpected-session
+    detection still sees them. Known-live names are compared to live inventory
+    names restricted to the sessions this snapshot already queried.
+    """
+    known_live: set[str] = set()
+    known_sessions: set[str] = set()
+    for name, payload in session_state.items():
+        require(
+            isinstance(payload, dict),
+            f"session {name!r} snapshot omitted runtime state",
+        )
+        proven = payload.get("state")
+        if proven not in {"live", "absent"}:
+            raise AssertionError(
+                f"session {name!r} has unknown proven state {proven!r}"
+            )
+        known_sessions.add(name)
+        if proven == "live":
+            known_live.add(name)
+    deadline = time.monotonic() + timeout
+    last: dict[str, Literal["live", "exited"]] | None = None
+    while time.monotonic() < deadline:
+        last = session_inventory(binary, env)
+        listed_live_known = {
+            name for name, state in last.items() if state == "live" and name in known_sessions
+        }
+        if listed_live_known == known_live:
+            return last
+        time.sleep(0.1)
+    proven = {
+        name: payload.get("state") if isinstance(payload, dict) else payload
+        for name, payload in session_state.items()
+    }
+    raise AssertionError(
+        "session inventory did not become coherent with per-session queries: "
+        f"inventory={last!r}, sessions={proven!r}"
+    )
+
+
 def wait_for_tabs(
     binary: pathlib.Path, env: dict[str, str], session: str
 ) -> list[dict[str, object]]:
@@ -1365,8 +1413,13 @@ def runtime_state_snapshot(
                 "state": "live",
                 "tabs": wait_for_stable_tab_state(binary, env, session),
             }
+    # Independent one-shot list-sessions can omit a session whose foreground
+    # list-tabs query already proved live. Retry inventory until membership
+    # matches those proven states; extra inventory entries stay visible.
     snapshot = {
-        "session_inventory": session_inventory(binary, env),
+        "session_inventory": session_inventory_until_coherent(
+            binary, env, session_state
+        ),
         "sessions": session_state,
         "server_processes": server_processes_for_socket_root(
             pathlib.Path(env["VC_FRAME_SOCKET_DIR"])
