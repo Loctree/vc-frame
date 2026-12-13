@@ -87,6 +87,15 @@ web_client_count 0
 
 
 class VcSessionBounceTests(unittest.TestCase):
+    def test_provider_must_occupy_a_launch_position(self):
+        for cmd in ("tail -f codex", "cat /tmp/claude", "echo x9run resume agy",
+                    "env MODE=test git show codex", "vibecrafted status codex"):
+            self.assertIsNone(bounce.parse_agent_command(cmd), cmd)
+        for cmd in ("/bin/codex resume", "/usr/bin/env PATH=/bin exec /opt/x9run init codex",
+                    "vibecrafted resume codex --repo /tmp/agy"):
+            self.assertEqual(bounce.parse_agent_command(cmd)["provider"], "codex", cmd)
+        self.assertEqual(bounce.parse_agent_command(None, "5 · Test · agy · repo")["provider"], "agy")
+
     def test_parse_list_sessions_output(self) -> None:
         parsed = bounce.parse_list_sessions_output(SAMPLE_LIST_SESSIONS)
         self.assertEqual(len(parsed), 3)
