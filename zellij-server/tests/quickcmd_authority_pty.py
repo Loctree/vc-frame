@@ -146,6 +146,11 @@ def main():
         parser.error("--panels-contract requires --context-layers and --frontend-fixture")
     columns = 167 if args.panels_contract else 120
     terminal_rows = 45 if args.panels_contract else 30
+    def assert_quick_position(pane):
+        # Frame may round x and width down independently by one cell.
+        assert 1 <= pane["pane_y"] <= 2, pane
+        assert columns - 1 <= pane["pane_x"] + pane["pane_columns"] <= columns, pane
+
     assert 1 <= args.repeat <= 10 and 0 <= args.resize_burst <= 100
     args.modes = list(args.modes) * args.repeat
     args.output.mkdir(parents=True, exist_ok=False)
@@ -717,6 +722,7 @@ def main():
             snapshot(f"{index}-{mode}-opened")
             assert chrome(opened) == chrome_before
             assert len(new_panes) == 1 and new_panes[0]["is_floating"], new_panes
+            assert_quick_position(new_panes[0])
             clients_open = cli("action", "list-clients")
             origin_id = before_clients.splitlines()[2].split()[0]
             origin_row = next(row.split() for row in clients_open.splitlines()[1:]
@@ -908,6 +914,7 @@ def main():
                 restored = inventory("context-restored")
                 quicks = [p for p in restored if not p["is_plugin"] and p["id"] not in terminal_ids]
                 assert len(quicks) == 1 and quicks[0]["id"] == quick_id and not quicks[0]["is_suppressed"]
+                assert_quick_position(quicks[0])
                 assert (quicks[0]["pane_y"], quicks[0]["pane_rows"]) == (
                     new_panes[0]["pane_y"], new_panes[0]["pane_rows"]), "restored tool moved over content headers"
                 assert all(p["is_suppressed"] for p in restored
