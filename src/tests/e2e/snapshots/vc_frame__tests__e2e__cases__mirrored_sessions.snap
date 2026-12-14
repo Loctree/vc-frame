@@ -3,8 +3,8 @@ source: src/tests/e2e/cases.rs
 expression: first_runner_snapshot
 ---
         𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Tab #1  x +2 + Tab            Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa 
-SESSIONS 1 · Mirrored Se┌ Launchpad ───────────────────────────────────────────────────────────────────────────────────┐
-01 ◉ Mirrored Sessions  │                                                                                              │
+SESSIONS 1 · mirrored_se┌ Launchpad ───────────────────────────────────────────────────────────────────────────────────┐
+01 ◉ mirrored_sessions  │                                                                                              │
    ◉ Launchpad          │                                                                                              │
                         │                                                                                              │
                         │                                                                                              │

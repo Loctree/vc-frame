@@ -279,16 +279,19 @@ fn blank_inline_base_ribbon(snapshot: &str) -> String {
     lines
 }
 
-/// A background "Workspace" session is created beside the e2e session and
-/// sometimes is still absent when the snapshot lands. Drop that one unfocused
-/// row, renumber the e2e session back to `01`, and shift only the left rail
-/// so the pane text stays on the same lines.
+/// A background workspace session is created beside the e2e session and
+/// sometimes is still absent when the snapshot lands. Its friendly title is
+/// `Workspace` (empty name or a generated UUID). The rail now prints the raw
+/// session name from `vc-frame ls`, so the same row can read `01 ○`,
+/// `01 ○ Workspace`, or `01 ○ <uuid>`. Drop that one unfocused row, renumber
+/// the e2e session back to `01`, and shift only the left rail so the pane
+/// text stays on the same lines.
 fn drop_optional_unfocused_workspace_session(snapshot: &str) -> String {
     let ends_with_newline = snapshot.ends_with('\n');
     let mut lines: Vec<String> = snapshot.lines().map(str::to_owned).collect();
     let Some(row) = lines.iter().position(|line| {
         line.split_once('│')
-            .is_some_and(|(left, _)| left.trim() == "01 ○ Workspace")
+            .is_some_and(|(left, _)| is_optional_workspace_rail_cell(left))
     }) else {
         return snapshot.to_owned();
     };
@@ -337,6 +340,21 @@ fn drop_optional_unfocused_workspace_session(snapshot: &str) -> String {
         joined.push('\n');
     }
     joined
+}
+
+fn is_optional_workspace_rail_cell(left: &str) -> bool {
+    let left = left.trim();
+    if left == "01 ○" || left == "01 ○ Workspace" {
+        return true;
+    }
+    let Some(name) = left.strip_prefix("01 ○ ") else {
+        return false;
+    };
+    // `friendly_session_title` still calls an empty name or a UUID "Workspace".
+    // A clipped UUID is only hex and hyphens; real e2e session names are not.
+    name == "Workspace"
+        || (name.chars().filter(|c| c.is_ascii_hexdigit()).count() >= 8
+            && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
 }
 
 fn fit_to_columns(text: &str, width: usize) -> String {
@@ -674,6 +692,49 @@ SESSIONS 1 · E2e Test│pane
         account_for_races_in_snapshot(with_workspace.to_owned()),
         account_for_races_in_snapshot(without_workspace.to_owned())
     );
+
+    // The rail prints `vc-frame ls` names. The same optional row is then blank
+    // (empty identity) or a generated UUID, and the current session is `e2e-test`.
+    let with_raw_name = "\
+SESSIONS 2 · e2e-test│pane
+01 ○                │
+02 ◉ e2e-test       │BODY
+   ◉ Launchpad      │
++ Open              │
+                    │
+";
+    let with_uuid = "\
+SESSIONS 2 · e2e-test│pane
+01 ○ 50042b41-2eda-4│
+02 ◉ e2e-test       │BODY
+   ◉ Launchpad      │
++ Open              │
+                    │
+";
+    let without_raw_name = "\
+SESSIONS 1 · e2e-test│pane
+01 ◉ e2e-test       │
+   ◉ Launchpad      │BODY
++ Open              │
+                    │
+                    │
+";
+    assert_eq!(
+        account_for_races_in_snapshot(with_raw_name.to_owned()),
+        account_for_races_in_snapshot(without_raw_name.to_owned())
+    );
+    assert_eq!(
+        account_for_races_in_snapshot(with_uuid.to_owned()),
+        account_for_races_in_snapshot(without_raw_name.to_owned())
+    );
+    // A real second session keeps its name and its ordinal.
+    let named_peer = "\
+SESSIONS 2 · e2e-test│pane
+01 ○ other-session  │
+02 ◉ e2e-test       │BODY
+";
+    assert!(account_for_races_in_snapshot(named_peer.to_owned()).contains("01 ○ other-session"));
+    assert!(account_for_races_in_snapshot(named_peer.to_owned()).contains("SESSIONS 2"));
 }
 
 #[test]
