@@ -378,9 +378,11 @@ def main():
     def mode_visible(child, mode):
         top, bottom = child["screen"].display[0], child["screen"].display[-1]
         if mode == "normal":
-            return "▷ N" in top and all(word in bottom for word in ("LOCK", "PANE", "TAB", "RESIZE"))
+            return ("▷ N" in top
+                    and all(word in bottom for word in ("LOCK", "PANE", "TAB"))
+                    and any(label in bottom for label in ("RESIZE", "RSIZE")))
         if mode == "tab":
-            return "𝌁 T" in top and "Break out" in bottom
+            return "𝌁 T" in top and all(word in bottom for word in ("TAB", "New", "Move", "Close"))
         if mode == "locked":
             return "⚿ L" in top and "LOCK" in bottom and "PANE" not in bottom
         raise ValueError(mode)
