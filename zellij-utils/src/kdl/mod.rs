@@ -6036,6 +6036,7 @@ impl TabInfo {
             selectable_tiled_panes_count,
             selectable_floating_panes_count,
             tab_id,
+            display_label: optional_string_node!("display_label"),
             has_bell_notification: false,
             is_flashing_bell: false,
         })
@@ -6118,6 +6119,12 @@ impl TabInfo {
         let mut tab_id = KdlNode::new("tab_id");
         tab_id.push(self.tab_id as i64);
         kdl_doucment.nodes_mut().push(tab_id);
+
+        if let Some(label) = &self.display_label {
+            let mut node = KdlNode::new("display_label");
+            node.push(label.clone());
+            kdl_doucment.nodes_mut().push(node);
+        }
 
         kdl_doucment
     }
@@ -6518,6 +6525,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 selectable_floating_panes_count: 10,
                 tab_id: 0,
                 is_flashing_bell: false,
+                display_label: None,
                 has_bell_notification: false,
             },
             TabInfo {
@@ -6539,6 +6547,7 @@ fn serialize_and_deserialize_session_info_with_data() {
                 selectable_floating_panes_count: 10,
                 tab_id: 1,
                 is_flashing_bell: false,
+                display_label: None,
                 has_bell_notification: false,
             },
         ],
@@ -6563,6 +6572,23 @@ fn serialize_and_deserialize_session_info_with_data() {
     let deserealized = SessionInfo::from_string(&serialized, "not this session").unwrap();
     assert_eq!(session_info, deserealized);
     insta::assert_snapshot!(serialized);
+}
+
+#[test]
+fn tab_display_label_survives_peer_metadata_and_is_optional_for_older_sessions() {
+    let mut tab = TabInfo {
+        tab_id: 4,
+        name: "Shell".into(),
+        display_label: Some("codex · Przegląd".into()),
+        ..Default::default()
+    };
+    let wire = crate::plugin_api::event::ProtobufTabInfo::try_from(tab.clone()).unwrap();
+    assert_eq!(TabInfo::try_from(wire).unwrap(), tab);
+    assert_eq!(TabInfo::decode_from_kdl(&tab.encode_to_kdl()).unwrap(), tab);
+    tab.display_label = None;
+    let older = tab.encode_to_kdl();
+    assert!(older.get("display_label").is_none());
+    assert_eq!(TabInfo::decode_from_kdl(&older).unwrap(), tab);
 }
 
 #[test]
