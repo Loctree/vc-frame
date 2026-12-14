@@ -4,7 +4,7 @@ expression: last_snapshot
 ---
         𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Tab #1  x +2 + Tab            Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa 
 SESSIONS 1             │                                                                                                
-01 ◉ E2e Test          │  LAUNCHPAD                                                                                     
+01 ◉ e2e-test          │  LAUNCHPAD                                                                                     
    ◉ Launchpad         │                                                                                                
    ○ Agents · Agent Wor│  Launcher missing: /config/.config/vibecrafted/vc-frame/vc-start-here.py                       
    ○ ⚠ Shell           │  Repair: run make install from the Vibecrafted checkout with your verified Runtime Pack        

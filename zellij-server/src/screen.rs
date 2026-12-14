@@ -7797,6 +7797,7 @@ impl Screen {
                 selectable_tiled_panes_count,
                 selectable_floating_panes_count,
                 tab_id: tab.id,
+                display_label: None,
                 has_bell_notification: tab.tab_has_pending_bell
                     && !self.active_tab_ids.values().any(|i| i == &tab.id),
                 is_flashing_bell: tab.tab_bell_flash
@@ -7842,6 +7843,7 @@ impl Screen {
                     selectable_tiled_panes_count,
                     selectable_floating_panes_count,
                     tab_id: tab.id,
+                    display_label: None,
                     has_bell_notification: tab.tab_has_pending_bell && *active_tab_index != tab.id,
                     is_flashing_bell: tab.tab_bell_flash && *active_tab_index != tab.id,
                 };
@@ -10882,6 +10884,7 @@ impl Screen {
                 selectable_tiled_panes_count,
                 selectable_floating_panes_count,
                 tab_id: tab.id,
+                display_label: None,
                 has_bell_notification: tab.tab_has_pending_bell
                     && !self.active_tab_ids.values().any(|i| i == &tab.id),
                 is_flashing_bell: tab.tab_bell_flash
