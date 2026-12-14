@@ -763,7 +763,12 @@ def main():
                 wait(lambda: "Panels" in active["screen"].display[0], "panels-chip")
                 column = active["screen"].display[0].index("Panels") + 2
                 os.write(active["fd"], f"\x1b[<0;{column};1M\x1b[<0;{column};1m".encode())
-                wait(lambda: "d details" in "\n".join(active["screen"].display[1:-1]),
+                # Narrow drawers elide the end of the shortcut legend.
+                def panels_visible():
+                    body = "\n".join(active["screen"].display[1:-1])
+                    return "Panels ·" in body and "f filter" in body
+
+                wait(panels_visible,
                      "panels-open")
                 def quick_hidden():
                     panes = inventory("context-panels")
@@ -901,7 +906,7 @@ def main():
                      "panel-details-expanded")
                 snapshot("context-details")
                 os.write(active["fd"], b"\x1b")
-                wait(lambda: "d details" not in "\n".join(active["screen"].display[1:-1]),
+                wait(lambda: not panels_visible(),
                      "panels-dismissed")
                 os.write(active["fd"], bytes.fromhex(receipt["shortcut_hex"]))
                 wait(lambda: "❯_ Quick cmd" in "\n".join(active["screen"].display[1:-1]),
