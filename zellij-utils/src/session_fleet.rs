@@ -210,24 +210,30 @@ pub fn parse_agent_command(
             .split_whitespace()
             .map(|t| t.trim_matches(|c| c == '"' || c == '\''))
             .collect();
-        for (idx, tok) in tokens.iter().enumerate() {
-            let basename = Path::new(tok)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(tok);
-            if matches!(basename, "x9run" | "vibecrafted") {
-                for next_tok in tokens.iter().skip(idx + 1).take(3) {
-                    if let Some(norm) = normalize_provider(next_tok) {
-                        provider = Some(norm.to_owned());
-                        break;
-                    }
-                }
-            } else if provider.is_none()
-                && let Some(norm) = normalize_provider(basename)
+        // A provider name in a filename, prompt or option is not a launch.
+        let mut args = tokens.as_slice();
+        while let Some((word, rest)) = args.split_first() {
+            let base = Path::new(word).file_name()?.to_str()?;
+            if matches!(base, "env" | "exec" | "command" | "nohup" | "--" | "-i")
+                || word.contains('=')
             {
-                provider = Some(norm.to_owned());
+                args = rest;
+                continue;
             }
-
+            provider = match base {
+                "x9run" | "vibecrafted" => match rest {
+                    ["init" | "resume" | "fork" | "run" | "implement", name, ..] => {
+                        normalize_provider(name)
+                    },
+                    [name, ..] => normalize_provider(name),
+                    [] => None,
+                },
+                _ => normalize_provider(base),
+            }
+            .map(str::to_owned);
+            break;
+        }
+        for (idx, tok) in tokens.iter().enumerate() {
             if matches!(*tok, "--session" | "--resume" | "-s")
                 && let Some(val) = tokens.get(idx + 1)
                 && !val.starts_with('-')
@@ -868,6 +874,36 @@ panes {
 connected_clients 1
 web_client_count 0
 "#;
+
+    #[test]
+    fn provider_must_occupy_a_launch_position() {
+        for cmd in [
+            "tail -f codex",
+            "cat /tmp/claude",
+            "echo x9run resume agy",
+            "env MODE=test git show codex",
+            "vibecrafted status codex",
+        ] {
+            assert_eq!(parse_agent_command(Some(cmd), None), None, "{cmd}");
+        }
+        for cmd in [
+            "/bin/codex resume",
+            "/usr/bin/env PATH=/bin exec /opt/x9run init codex",
+            "vibecrafted resume codex --repo /tmp/agy",
+        ] {
+            assert_eq!(
+                parse_agent_command(Some(cmd), None).unwrap().0,
+                "codex",
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            parse_agent_command(None, Some("5 · Test · agy · repo"))
+                .unwrap()
+                .0,
+            "agy"
+        );
+    }
 
     #[test]
     fn summarizes_live_and_exited_agent_counts_and_formats_operator_line() {

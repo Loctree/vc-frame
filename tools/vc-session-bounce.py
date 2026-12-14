@@ -258,20 +258,21 @@ def parse_agent_command(
         except ValueError:
             tokens = cmd.split()
 
+        # Match the executable position used by session_fleet::parse_agent_command.
         for idx, tok in enumerate(tokens):
             base = Path(tok).name.lower()
+            if base in ("env", "exec", "command", "nohup", "--", "-i") or "=" in tok:
+                continue
             if base in ("x9run", "vibecrafted"):
-                # Look ahead for verb (`resume`, `fork`, etc.) or provider
-                for sub_idx in range(idx + 1, min(idx + 4, len(tokens))):
-                    cand = normalize_provider(tokens[sub_idx])
-                    if cand:
-                        provider = cand
-                        break
-            elif provider is None:
-                cand = normalize_provider(base)
-                if cand:
-                    provider = cand
+                args = tokens[idx + 1:]
+                if args and args[0] in ("init", "resume", "fork", "run", "implement"):
+                    args = args[1:]
+                provider = normalize_provider(args[0]) if args else None
+            else:
+                provider = normalize_provider(base)
+            break
 
+        for idx, tok in enumerate(tokens):
             if tok in ("--session", "--resume", "-s") and idx + 1 < len(tokens):
                 val = tokens[idx + 1]
                 if not val.startswith("-"):
