@@ -54,6 +54,21 @@ fn status_row_settled(snapshot: &str) -> bool {
     !snapshot.lines().any(status_line_is_chip_only)
 }
 
+/// A frame is acceptable when the status row is settled and the caller's
+/// predicate matches this frame. A later frame may stand in only after the
+/// generation chip is published (`+g`…). A blank status bar has no `GEN ?`
+/// placeholder, so it looks settled, and treating it as a substitute drops
+/// the frame the caller actually waited for.
+fn snapshot_frame_is_acceptable(snapshot: &str, ready: bool, have_ready_frame: bool) -> bool {
+    if !status_row_settled(snapshot) {
+        return false;
+    }
+    if ready {
+        return true;
+    }
+    have_ready_frame && snapshot.contains("+g")
+}
+
 fn status_line_is_chip_only(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -1157,7 +1172,7 @@ impl RemoteRunner {
             if ready {
                 ready_snapshot = Some(snapshot.clone());
             }
-            if status_row_settled(&snapshot) && (ready || ready_snapshot.is_some()) {
+            if snapshot_frame_is_acceptable(&snapshot, ready, ready_snapshot.is_some()) {
                 return snapshot;
             }
             if ready_snapshot.is_some() {
@@ -1236,6 +1251,22 @@ mod cleanup_contract_tests {
         ));
         assert!(status_row_settled(
             "pane\n ⌃g  LOCK  ⌃p  PANE  e2e-test !  4.5.1+ga60d44e6 ?"
+        ));
+    }
+
+    #[test]
+    fn blank_status_bar_does_not_replace_a_ready_frame() {
+        let blank = "\n\n┌ Pane #1\n";
+        assert!(status_row_settled(blank));
+        assert!(!snapshot_frame_is_acceptable(blank, false, true));
+        assert!(snapshot_frame_is_acceptable(blank, true, false));
+
+        let published = "pane\n ⌃g  LOCK  ⌃p  PANE  e2e-test !  4.5.1+ga60d44e6 ?";
+        assert!(snapshot_frame_is_acceptable(published, false, true));
+        assert!(!snapshot_frame_is_acceptable(
+            "pane\n                                                                 e2e-test !  4.5.1+ga60d44e6 ?",
+            false,
+            true
         ));
     }
 
