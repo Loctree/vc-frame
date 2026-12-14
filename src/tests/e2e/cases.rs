@@ -2029,18 +2029,26 @@ pub fn status_bar_loads_custom_keybindings() {
         RemoteRunner::kill_running_sessions(fake_win_size);
         let mut runner = RemoteRunner::new_with_config(fake_win_size, config_file_name);
         runner.run_all_steps();
-        let last_snapshot = runner.take_snapshot_after(Step {
-            name: "Wait for app to load",
-            instruction: |remote_terminal: RemoteTerminal| -> bool {
-                let mut step_is_complete = false;
-                if remote_terminal.cursor_position_is(3, 2)
-                    && remote_terminal.snapshot_contains("LOCK")
-                {
-                    step_is_complete = true;
-                }
-                step_is_complete
+        // The rail's session list arrives after the pane. A 500ms wait
+        // snapshots that list while the current row is still an empty
+        // session and the e2e session has no tabs yet.
+        let last_snapshot = runner.take_snapshot_after_with_retries(
+            Step {
+                name: "Wait for app to load",
+                instruction: |remote_terminal: RemoteTerminal| -> bool {
+                    let mut step_is_complete = false;
+                    if remote_terminal.cursor_position_is(3, 2)
+                        && remote_terminal.snapshot_contains("LOCK")
+                        && remote_terminal.snapshot_contains("01 ◉ e2e-test")
+                        && remote_terminal.snapshot_contains("◉ Launchpad")
+                    {
+                        step_is_complete = true;
+                    }
+                    step_is_complete
+                },
             },
-        });
+            100,
+        );
         if runner.test_timed_out && test_attempts > 0 {
             test_attempts -= 1;
             continue;
@@ -3712,15 +3720,21 @@ pub fn use_custom_layout_with_relative_path() {
         RemoteRunner::kill_running_sessions(fake_win_size);
         let mut runner = RemoteRunner::new_with_config_dir(fake_win_size, config_dir_name);
         runner.run_all_steps();
-        let last_snapshot = runner.take_snapshot_after(Step {
-            name: "Wait for app to start",
-            instruction: |remote_terminal: RemoteTerminal| -> bool {
-                let lines = remote_terminal.lines();
-                lines.len() > 2
-                    && lines[0].trim().starts_with("Ctrl +")
-                    && lines[1].trim().starts_with("Tip:")
+        // The classic status bar paints two blank rows before `Ctrl +` / `Tip:`.
+        // Five retries (500ms) expire on those blanks, and the assertion then
+        // compares them to the normalized `STATUS` line.
+        let last_snapshot = runner.take_snapshot_after_with_retries(
+            Step {
+                name: "Wait for app to start",
+                instruction: |remote_terminal: RemoteTerminal| -> bool {
+                    let lines = remote_terminal.lines();
+                    lines.len() > 2
+                        && lines[0].trim().starts_with("Ctrl +")
+                        && lines[1].trim().starts_with("Tip:")
+                },
             },
-        });
+            100,
+        );
         if runner.test_timed_out && test_attempts > 0 {
             test_attempts -= 1;
             continue;
