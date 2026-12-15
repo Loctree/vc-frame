@@ -1,0 +1,125 @@
+use super::copy::{self, ContinueKind};
+use super::{WizardEnd, persist_finished};
+use dialoguer::{Confirm, Select, theme::SimpleTheme};
+use std::io::{self, IsTerminal, Write};
+use zellij_utils::cli::CliArgs;
+use zellij_utils::input::user_prefs::{UserPrefs, resolve_prefs_path_for_write};
+
+pub fn run(opts: &CliArgs, kind: ContinueKind) -> WizardEnd {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!("vc-frame onboard needs an interactive terminal.");
+        eprintln!("Use `vc-frame onboard --web` for the loopback form.");
+        return WizardEnd::Failed(2);
+    }
+
+    let path = match resolve_prefs_path_for_write(opts) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return WizardEnd::Failed(1);
+        },
+    };
+    let mut prefs = UserPrefs::load_or_default(&path);
+
+    let theme = SimpleTheme;
+    if !confirm_continue(&theme, copy::what_this_is(), true) {
+        return cancel();
+    }
+    if !confirm_continue(&theme, copy::how_it_works(), true) {
+        return cancel();
+    }
+
+    println!("{}", copy::konfigurator_intro());
+    prefs = match configure_prefs(&theme, prefs) {
+        Some(prefs) => prefs,
+        None => return cancel(),
+    };
+
+    println!("{}", copy::quick_start(&path, kind));
+    let finish = match Confirm::with_theme(&theme)
+        .with_prompt("Finish and save these preferences?")
+        .default(true)
+        .interact()
+    {
+        Ok(value) => value,
+        Err(_) => return cancel(),
+    };
+    if !finish {
+        return cancel();
+    }
+
+    persist_finished(opts, prefs)
+}
+
+fn configure_prefs(theme: &SimpleTheme, mut prefs: UserPrefs) -> Option<UserPrefs> {
+    let choices = UserPrefs::theme_items(prefs.display_theme());
+    let initial = choices
+        .iter()
+        .position(|item| item == prefs.display_theme())
+        .unwrap_or(0);
+    let selected = Select::with_theme(theme)
+        .with_prompt("Theme (grayscale is the product default)")
+        .items(&choices)
+        .default(initial)
+        .interact()
+        .ok()?;
+    prefs.theme = Some(choices[selected].clone());
+
+    prefs.mouse_mode = Some(confirm_flag(
+        theme,
+        "Mouse mode (Shift bypasses capture)",
+        prefs.display_mouse_mode(),
+    )?);
+    prefs.pane_frames = Some(confirm_flag(
+        theme,
+        "Draw pane frames",
+        prefs.display_pane_frames(),
+    )?);
+    prefs.copy_on_select = Some(confirm_flag(
+        theme,
+        "Copy to the clipboard when selecting text",
+        prefs.display_copy_on_select(),
+    )?);
+    prefs.simplified_ui = Some(confirm_flag(
+        theme,
+        "Simplified UI (plugin layout compatible with more fonts)",
+        prefs.display_simplified_ui(),
+    )?);
+    Some(prefs)
+}
+
+fn confirm_flag(theme: &SimpleTheme, prompt: &str, default: bool) -> Option<bool> {
+    Confirm::with_theme(theme)
+        .with_prompt(prompt)
+        .default(default)
+        .interact()
+        .ok()
+}
+
+fn confirm_continue(theme: &SimpleTheme, page: &str, default: bool) -> bool {
+    println!("{page}");
+    println!("Enter continues. n cancels and writes nothing.");
+    let _ = io::stdout().flush();
+    Confirm::with_theme(theme)
+        .with_prompt("Continue?")
+        .default(default)
+        .interact()
+        .unwrap_or(false)
+}
+
+fn cancel() -> WizardEnd {
+    eprintln!("Cancelled. Nothing was written.");
+    WizardEnd::Cancelled
+}
+
+pub fn offer_first_run() -> Option<bool> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return None;
+    }
+    println!("{}", copy::first_run_offer());
+    Confirm::with_theme(&SimpleTheme)
+        .with_prompt("Run the first-run wizard before the workspace?")
+        .default(true)
+        .interact()
+        .ok()
+}
