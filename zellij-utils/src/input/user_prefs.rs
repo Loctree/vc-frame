@@ -135,8 +135,10 @@ impl UserPrefs {
         options
     }
 
-    pub fn load_or_default(path: &Path) -> Self {
-        load(path).unwrap_or_default().with_wizard_defaults()
+    /// Load preferences for the wizard. A missing file is empty defaults.
+    /// An unreadable or invalid file is an error: the file is not rewritten.
+    pub fn load_for_wizard(path: &Path) -> Result<Self, UserPrefsError> {
+        Ok(load(path)?.with_wizard_defaults())
     }
 
     fn with_wizard_defaults(self) -> Self {
@@ -348,7 +350,13 @@ pub fn write_prefs(path: &Path, prefs: &UserPrefs) -> Result<(), UserPrefsError>
     } else {
         String::new()
     };
-    let next = merge_toml_text(&existing, prefs)?;
+    let next = merge_toml_text(&existing, prefs).map_err(|error| match error {
+        UserPrefsError::Parse { reason, .. } => UserPrefsError::Parse {
+            path: path.display().to_string(),
+            reason,
+        },
+        other => other,
+    })?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::Builder::new()
         .prefix(".vc-frame-prefs-")
@@ -576,9 +584,38 @@ theme = "dracula"
     fn invalid_toml_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(USER_PREFS_FILE_NAME);
-        fs::write(&path, "this is not [ toml").unwrap();
-        assert!(write_prefs(&path, &sample_finished()).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "this is not [ toml");
+        let original = "keep_me = true\n\nbroken =\n";
+        fs::write(&path, original).unwrap();
+        let err = write_prefs(&path, &sample_finished()).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&path.display().to_string()),
+            "write error must name the path:\n{msg}"
+        );
+        assert!(
+            msg.contains("line") || msg.contains("column"),
+            "write error must name line/column:\n{msg}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn load_for_wizard_reports_path_and_leaves_invalid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(USER_PREFS_FILE_NAME);
+        let original = "keep_me = true\n\nbroken =\n";
+        fs::write(&path, original).unwrap();
+        let err = UserPrefs::load_for_wizard(&path).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&path.display().to_string()),
+            "load error must name the path:\n{msg}"
+        );
+        assert!(
+            msg.contains("line") || msg.contains("column"),
+            "load error must name line/column:\n{msg}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]

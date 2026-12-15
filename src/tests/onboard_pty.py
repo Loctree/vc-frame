@@ -96,19 +96,25 @@ def _write(master: int, data: str) -> None:
 def _wait(pid: int, timeout: float) -> int:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        waited, status = os.waitpid(pid, os.WNOHANG)
+        try:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return 1
         if waited == pid:
             if os.WIFEXITED(status):
                 return os.WEXITSTATUS(status)
             return 1
         time.sleep(0.05)
-    os.kill(pid, signal.SIGTERM)
-    time.sleep(0.2)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+    _reap(pid, 1)
     try:
         os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
-    os.waitpid(pid, 0)
+    _reap(pid, 1)
     raise AssertionError("process did not exit")
 
 
@@ -171,7 +177,10 @@ def _finish_wizard(master: int, collected: list[str]) -> None:
 def _reap(pid: int, timeout: float) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        waited, _status = os.waitpid(pid, os.WNOHANG)
+        try:
+            waited, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return
         if waited == pid:
             return
         time.sleep(0.05)
@@ -181,36 +190,131 @@ def _reap(pid: int, timeout: float) -> None:
         pass
     deadline = time.time() + 2
     while time.time() < deadline:
-        waited, _status = os.waitpid(pid, os.WNOHANG)
+        try:
+            waited, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return
         if waited == pid:
             return
         time.sleep(0.05)
 
 
+def _tmp_roots() -> set[Path]:
+    return {Path("/tmp").resolve(), Path("/private/tmp").resolve()}
+
+
+def _assert_isolated_socket_dir(socket_dir: Path) -> Path:
+    socket_dir = socket_dir.resolve()
+    live_default = (Path("/tmp") / f"vc-frame-{os.getuid()}").resolve()
+    if socket_dir == live_default or str(live_default) in str(socket_dir):
+        raise AssertionError(f"refusing to kill sessions on live socket dir {socket_dir}")
+    if not (
+        socket_dir.name.startswith("vco") and socket_dir.parent.resolve() in _tmp_roots()
+    ):
+        raise AssertionError(f"refusing process scan outside isolated /tmp/vco*: {socket_dir}")
+    return socket_dir
+
+
+def _socket_dir_needles(socket_dir: Path) -> set[str]:
+    resolved = _assert_isolated_socket_dir(socket_dir)
+    return {
+        str(resolved),
+        f"/tmp/{resolved.name}",
+        f"/private/tmp/{resolved.name}",
+    }
+
+
+def _pids_using_socket_dir(socket_dir: Path) -> list[int]:
+    needles = _socket_dir_needles(socket_dir)
+    result = subprocess.run(
+        ["ps", "-ax", "-o", "pid=,command="],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    pids: list[int] = []
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line or not any(needle in line for needle in needles):
+            continue
+        pid_s, _, cmd = line.partition(" ")
+        if "vc-frame" not in cmd:
+            continue
+        try:
+            pids.append(int(pid_s))
+        except ValueError:
+            continue
+    return pids
+
+
+def _kill_pids(pids: list[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _wait_gone(pids: list[int], timeout: float) -> list[int]:
+    remaining = set(pids)
+    deadline = time.time() + timeout
+    while remaining and time.time() < deadline:
+        still: set[int] = set()
+        for pid in remaining:
+            try:
+                os.kill(pid, 0)
+                still.add(pid)
+            except OSError:
+                pass
+        remaining = still
+        time.sleep(0.05)
+    return sorted(remaining)
+
+
+def _cleanup_socket_dir(env: dict[str, str]) -> None:
+    socket_dir = Path(env["VC_FRAME_SOCKET_DIR"]).resolve()
+    _assert_isolated_socket_dir(socket_dir)
+    if socket_dir.exists() and socket_dir.name.startswith("vco"):
+        subprocess.run(["/bin/rm", "-rf", str(socket_dir)], check=False, timeout=5)
+
+
 def _stop_isolated(bin_path: str, env: dict[str, str], pid: int, master: int) -> None:
+    socket_dir = _assert_isolated_socket_dir(Path(env["VC_FRAME_SOCKET_DIR"]))
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            [bin_path, "kill-all-sessions", "-y"],
+            env=env,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pass
+    server_pids = [proc for proc in _pids_using_socket_dir(socket_dir) if proc != pid]
+    _kill_pids(server_pids, signal.SIGTERM)
+    leftover_servers = _wait_gone(server_pids, 2)
+    _kill_pids(leftover_servers, signal.SIGKILL)
+    _wait_gone(leftover_servers, 1)
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
         pass
     _reap(pid, 3)
-    try:
-        os.close(master)
-    except OSError:
-        pass
-    socket_dir = Path(env["VC_FRAME_SOCKET_DIR"]).resolve()
-    live_default = Path("/tmp") / f"vc-frame-{os.getuid()}"
-    if socket_dir == live_default.resolve() or str(live_default) in str(socket_dir):
-        raise AssertionError(f"refusing to kill sessions on live socket dir {socket_dir}")
-    subprocess.run(
-        [bin_path, "delete-all-sessions", "-y", "--force"],
-        env=env,
-        capture_output=True,
-        timeout=8,
-        check=False,
-    )
-    time.sleep(0.2)
-    if socket_dir.exists() and socket_dir.name.startswith("vco"):
-        subprocess.run(["/bin/rm", "-rf", str(socket_dir)], check=False)
+    leftover = _pids_using_socket_dir(socket_dir)
+    if leftover:
+        _kill_pids(leftover, signal.SIGKILL)
+        _wait_gone(leftover, 1)
+        leftover = _pids_using_socket_dir(socket_dir)
+    if leftover:
+        raise AssertionError(
+            f"orphan vc-frame processes still using {socket_dir}: {leftover}"
+        )
+    _cleanup_socket_dir(env)
 
 
 def test_finish(bin_path: str) -> None:
@@ -228,6 +332,7 @@ def test_finish(bin_path: str) -> None:
                 os.close(master)
             except OSError:
                 pass
+            _cleanup_socket_dir(env)
         out = "".join(collected)
         if status != 0:
             raise AssertionError(f"onboard finish exited {status}\n{out}")
@@ -258,6 +363,7 @@ def test_cancel(bin_path: str) -> None:
                 os.close(master)
             except OSError:
                 pass
+            _cleanup_socket_dir(env)
         out = "".join(collected)
         if status != 0:
             raise AssertionError(f"onboard cancel exited {status}\n{out}")
@@ -279,7 +385,10 @@ def test_second_run(bin_path: str) -> None:
             _finish_wizard(master, collected)
             status = _wait(pid, 8)
         finally:
-            os.close(master)
+            try:
+                os.close(master)
+            except OSError:
+                pass
         if status != 0:
             raise AssertionError("first finish failed")
         first = open(os.path.join(env["VC_FRAME_CONFIG_DIR"], "config.toml"), encoding="utf-8").read()
@@ -291,7 +400,11 @@ def test_second_run(bin_path: str) -> None:
             _drain(master, 1.5, collected)
             status = _wait(pid, 8)
         finally:
-            os.close(master)
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            _cleanup_socket_dir(env)
         if status != 0:
             raise AssertionError(f"second-run cancel exited {status}")
         second = open(os.path.join(env["VC_FRAME_CONFIG_DIR"], "config.toml"), encoding="utf-8").read()
@@ -318,6 +431,52 @@ def test_first_launch_offer(bin_path: str) -> None:
         prefs = os.path.join(env["VC_FRAME_CONFIG_DIR"], "config.toml")
         if os.path.exists(prefs):
             raise AssertionError(f"first-run skip wrote config.toml\n{''.join(collected)}")
+
+
+def test_second_bare_launch_skips_wizard(bin_path: str) -> None:
+    with tempfile.TemporaryDirectory(
+        prefix="vc-frame-onboard-", ignore_cleanup_errors=True
+    ) as tmp:
+        env = _isolated_env(tmp)
+        pid, master = _spawn([bin_path], env)
+        collected: list[str] = []
+        try:
+            _read_until(master, ["first run", "wizard"], 12, collected)
+            _write(master, "\r")
+            _finish_wizard(master, collected)
+            out = "".join(collected)
+            if "Preferences saved" not in out and "Starting the workspace" not in out:
+                _read_until(
+                    master,
+                    ["Starting the workspace", "Preferences saved"],
+                    8,
+                    collected,
+                )
+            _drain(master, 0.8, collected)
+        finally:
+            _stop_isolated(bin_path, env, pid, master)
+        prefs = os.path.join(env["VC_FRAME_CONFIG_DIR"], "config.toml")
+        text = open(prefs, encoding="utf-8").read()
+        if "completed = true" not in text:
+            raise AssertionError(f"first bare launch did not complete onboarding\n{text}")
+        Path(env["VC_FRAME_SOCKET_DIR"]).mkdir(parents=True, exist_ok=True)
+        pid, master = _spawn([bin_path], env)
+        collected = []
+        try:
+            _drain(master, 2.0, collected)
+            out = "".join(collected)
+            if "IPC socket path is too long" in out:
+                raise AssertionError(f"isolated socket path overflowed\n{out}")
+            lowered = out.lower()
+            if "first run" in lowered or "run the first-run wizard" in lowered:
+                raise AssertionError(f"second bare launch re-offered the wizard\n{out}")
+            if "What this is" in out and "Continue?" in out:
+                raise AssertionError(f"second bare launch entered the wizard\n{out}")
+        finally:
+            _stop_isolated(bin_path, env, pid, master)
+        leftover = _pids_using_socket_dir(Path(env["VC_FRAME_SOCKET_DIR"]))
+        if leftover:
+            raise AssertionError(f"second bare launch left orphans: {leftover}")
 
 
 def test_first_launch_finish_starts_workspace(bin_path: str) -> None:
@@ -353,8 +512,18 @@ def test_first_launch_finish_starts_workspace(bin_path: str) -> None:
             raise AssertionError(f"missing completed marker\n{text}")
 
 
+def _reap_stale_vco_dirs() -> None:
+    for path in Path("/tmp").glob("vco*"):
+        if not path.is_dir() or not path.name.startswith("vco"):
+            continue
+        if _pids_using_socket_dir(path):
+            continue
+        subprocess.run(["/bin/rm", "-rf", str(path)], check=False, timeout=5)
+
+
 def main() -> int:
     bin_path = _bin()
+    _reap_stale_vco_dirs()
     cases = os.environ.get("VC_FRAME_ONBOARD_PTY_CASE", "all")
     if cases in ("all", "cancel"):
         print("pty: cancel", flush=True)
@@ -371,7 +540,11 @@ def main() -> int:
     if cases in ("all", "first_finish"):
         print("pty: first-launch finish", flush=True)
         test_first_launch_finish_starts_workspace(bin_path)
-    print("onboard PTY: cancel, finish, second-run, first-launch offer+finish ok")
+    if cases in ("all", "second_bare"):
+        print("pty: second bare launch", flush=True)
+        test_second_bare_launch_skips_wizard(bin_path)
+    _reap_stale_vco_dirs()
+    print("onboard PTY: cancel, finish, second-run, first-launch offer+finish, second-bare ok")
     return 0
 
 

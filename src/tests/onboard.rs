@@ -226,6 +226,44 @@ fn http_finish_keeps_custom_theme() {
 }
 
 #[test]
+fn http_finish_invalid_toml_surfaces_path_and_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(USER_PREFS_FILE_NAME);
+    let original = "keep_me = true\n\nbroken =\n";
+    std::fs::write(&path, original).unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.path().to_path_buf()),
+        ..CliArgs::default()
+    };
+    let (listener, url) = http::bind_loopback().expect("bind loopback");
+    let seed = UserPrefs::default();
+    let server_opts = opts.clone();
+    let server = thread::spawn(move || http::serve_until_done(&listener, &server_opts, &seed));
+    let form = "action=finish&theme=tokyo-night&mouse_mode=true&pane_frames=true&copy_on_select=true&simplified_ui=false";
+    let (status, body) = http_call(&url, "POST", "/", form);
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body.contains("Could not write preferences"),
+        "browser page must explain the failure:\n{body}"
+    );
+    assert!(
+        body.contains(&path.display().to_string()),
+        "browser page must name the path:\n{body}"
+    );
+    assert!(
+        body.contains("line") || body.contains("column"),
+        "browser page must name line/column:\n{body}"
+    );
+    assert!(
+        body.contains("left unchanged") || body.contains("unchanged"),
+        "browser page must say the file was left unchanged:\n{body}"
+    );
+    let end = server.join().expect("server thread");
+    assert_eq!(end, onboard::WizardEnd::Failed(1));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
 fn first_run_predicate_skips_non_bare_launches() {
     let opts = CliArgs::default();
     assert!(

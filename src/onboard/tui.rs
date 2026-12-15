@@ -19,7 +19,13 @@ pub fn run(opts: &CliArgs, kind: ContinueKind) -> WizardEnd {
             return WizardEnd::Failed(1);
         },
     };
-    let mut prefs = UserPrefs::load_or_default(&path);
+    let mut prefs = match UserPrefs::load_for_wizard(&path) {
+        Ok(prefs) => prefs,
+        Err(error) => {
+            eprintln!("{error}");
+            return WizardEnd::Failed(1);
+        },
+    };
 
     let theme = SimpleTheme;
     if !confirm_continue(&theme, copy::what_this_is(), true) {
@@ -48,7 +54,13 @@ pub fn run(opts: &CliArgs, kind: ContinueKind) -> WizardEnd {
         return cancel();
     }
 
-    persist_finished(opts, prefs)
+    match persist_finished(opts, prefs) {
+        Ok(_) => WizardEnd::Finished,
+        Err(error) => {
+            eprintln!("{error}");
+            WizardEnd::Failed(1)
+        },
+    }
 }
 
 fn configure_prefs(theme: &SimpleTheme, mut prefs: UserPrefs) -> Option<UserPrefs> {
