@@ -16,7 +16,13 @@ pub fn run(opts: &CliArgs) -> WizardEnd {
             return WizardEnd::Failed(1);
         },
     };
-    let prefs = UserPrefs::load_or_default(&path);
+    let prefs = match UserPrefs::load_for_wizard(&path) {
+        Ok(prefs) => prefs,
+        Err(error) => {
+            eprintln!("{error}");
+            return WizardEnd::Failed(1);
+        },
+    };
     let (listener, url) = match bind_loopback() {
         Ok(bound) => bound,
         Err(error) => {
@@ -110,23 +116,18 @@ fn handle_client(mut stream: TcpStream, opts: &CliArgs, prefs: &mut UserPrefs) -
             }
             apply_form(prefs, &form);
             match persist_finished(opts, prefs.clone()) {
-                WizardEnd::Finished => {
-                    let path = resolve_prefs_path_for_write(opts)
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|_| "config.toml".to_owned());
-                    let html = finish_html(&path);
+                Ok(path) => {
+                    let html = finish_html(&path.display().to_string());
                     let _ = write_http(&mut stream, 200, "text/html; charset=utf-8", &html);
                     let _ = stream.flush();
                     HandleResult::Done(WizardEnd::Finished)
                 },
-                other => {
-                    let _ = write_http(
-                        &mut stream,
-                        500,
-                        "text/plain; charset=utf-8",
-                        "failed to write preferences",
-                    );
-                    HandleResult::Done(other)
+                Err(error) => {
+                    eprintln!("{error}");
+                    let html = error_html(&error.to_string());
+                    let _ = write_http(&mut stream, 500, "text/html; charset=utf-8", &html);
+                    let _ = stream.flush();
+                    HandleResult::Done(WizardEnd::Failed(1))
                 },
             }
         },
@@ -423,6 +424,19 @@ fn finish_html(path: &str) -> String {
          <p>The next <code>vc-frame</code> start in this config directory opens the workspace with these preferences. CLI flags still win.</p>\
          </body></html>",
         path = escape_html(path),
+    )
+}
+
+fn error_html(error: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>vc-frame onboard</title></head>\
+         <body style=\"font:16px/1.45 ui-sans-serif,system-ui;background:#d9d3cd;color:#1f1c19;padding:2rem;\">\
+         <h1>Could not write preferences</h1>\
+         <p>The existing file was left unchanged.</p>\
+         <pre>{error}</pre>\
+         <p>This process will now exit.</p>\
+         </body></html>",
+        error = escape_html(error),
     )
 }
 

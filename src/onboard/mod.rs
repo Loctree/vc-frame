@@ -11,10 +11,12 @@ mod tui;
 use crate::commands;
 use copy::ContinueKind;
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use zellij_utils::cli::{CliArgs, OnboardCli};
 use zellij_utils::envs;
 use zellij_utils::input::user_prefs::{
-    UserPrefs, is_completed, resolve_prefs_path, resolve_prefs_path_for_write, write_prefs,
+    UserPrefs, UserPrefsError, is_completed, resolve_prefs_path, resolve_prefs_path_for_write,
+    write_prefs,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,25 +127,15 @@ where
     false
 }
 
-pub(crate) fn persist_finished(opts: &CliArgs, prefs: UserPrefs) -> WizardEnd {
-    let path = match resolve_prefs_path_for_write(opts) {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("{error}");
-            return WizardEnd::Failed(1);
-        },
-    };
+pub(crate) fn persist_finished(
+    opts: &CliArgs,
+    prefs: UserPrefs,
+) -> Result<PathBuf, UserPrefsError> {
+    let path = resolve_prefs_path_for_write(opts)?;
     let prefs = prefs.finished_now();
-    match write_prefs(&path, &prefs) {
-        Ok(()) => {
-            println!("Wrote operator preferences to {}", path.display());
-            WizardEnd::Finished
-        },
-        Err(error) => {
-            eprintln!("{error}");
-            WizardEnd::Failed(1)
-        },
-    }
+    write_prefs(&path, &prefs)?;
+    println!("Wrote operator preferences to {}", path.display());
+    Ok(path)
 }
 
 /// Used by the first-run else-branch so a later attach/layout path is unchanged.
