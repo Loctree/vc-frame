@@ -58,10 +58,8 @@ pub fn serve_until_done(listener: &TcpListener, opts: &CliArgs, seed: &UserPrefs
     let (sender, receiver) = mpsc::channel();
     let terminal_claimed = Arc::new(AtomicBool::new(false));
     loop {
-        if let Ok(result) = receiver.try_recv() {
-            if let HandleResult::Done(end) = result {
-                return end;
-            }
+        if let Ok(HandleResult::Done(end)) = receiver.try_recv() {
+            return end;
         }
         match listener.accept() {
             Ok((mut stream, peer)) if !peer.ip().is_loopback() => {
@@ -432,13 +430,13 @@ fn apply_form(
             ));
         }
     }
-    if let Some(action) = form.get("action") {
-        if action != "finish" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported form action: {action}"),
-            ));
-        }
+    if let Some(action) = form.get("action")
+        && action != "finish"
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported form action: {action}"),
+        ));
     }
     let mouse_mode = form_bool(form, "mouse_mode", prefs.display_mouse_mode())?;
     let pane_frames = form_bool(form, "pane_frames", prefs.display_pane_frames())?;
