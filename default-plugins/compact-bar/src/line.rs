@@ -33,9 +33,7 @@ pub const MODE_ZONE_COLS: usize = 5;
 pub const AFTER_BRAND_FIXED_COLS: usize =
     BRAND_DATUM_GAP_COLS + DATUM_PARTITION_COLS + MODE_LEAD_GAP_COLS + MODE_ZONE_COLS;
 /// `· ✍ Composer` padded to 13 grid cells (Z3 left half). The leading `·`
-/// is the Z3 seam after the Voc chip (decyzja Macieja 2026-10-05: every
-/// toolbar chip is separated the same way). Its shortcut lives permanently
-/// in the bottom status bar, never in the clickable chrome.
+/// separates the Voc and Composer chips. The shortcut stays in the status bar.
 pub const COMPOSER_CHIP_COLS: usize = 13;
 /// Leading seam + `❯_ Quick cmd` padded to 16 grid cells.
 /// Its shortcut lives permanently in the bottom status bar as well.
@@ -1243,7 +1241,7 @@ mod tests {
 
     #[test]
     fn golden_z3_toolbar_is_option_a() {
-        // Kanon topbara: opcja A (decyzja Macieja 2026-10-05). The protected
+        // The protected
         // Z3 zone reads `Voc · ✍ Composer · Panels N · ❯_ Quick cmd ☾ Aa`
         // — every chip behind a `·` seam, no pane counts, no brackets. Any
         // text drift here is a canon change and must update this golden on
