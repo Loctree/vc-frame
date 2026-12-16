@@ -184,6 +184,20 @@ impl UserPrefs {
         Ok(load(path)?.with_wizard_defaults())
     }
 
+    /// Initialize the wizard from raw KDL, then retain explicit TOML keys.
+    /// Reading raw KDL avoids applying this TOML again through `Config`.
+    pub fn load_for_wizard_with_kdl(path: &Path, opts: &CliArgs) -> Result<Self, UserPrefsError> {
+        let prefs = load(path)?;
+        let Some(kdl_path) = Config::config_file_path(opts).filter(|path| path.exists()) else {
+            return Ok(prefs.with_wizard_defaults());
+        };
+        let config = Config::from_path(&kdl_path, None).map_err(|error| UserPrefsError::Parse {
+            path: kdl_path.display().to_string(),
+            reason: error.to_string(),
+        })?;
+        Ok(prefs.with_wizard_config_defaults(&config.options))
+    }
+
     fn with_wizard_defaults(self) -> Self {
         Self {
             theme: Some(self.display_theme().to_owned()),
@@ -193,6 +207,26 @@ impl UserPrefs {
             simplified_ui: Some(self.display_simplified_ui()),
             ..self
         }
+    }
+
+    /// Fill only absent onboarding values from parsed KDL options.
+    pub fn with_wizard_config_defaults(mut self, options: &Options) -> Self {
+        if self.theme.is_none() {
+            self.theme = options.theme.clone();
+        }
+        if self.mouse_mode.is_none() {
+            self.mouse_mode = options.mouse_mode;
+        }
+        if self.pane_frames.is_none() {
+            self.pane_frames = options.pane_frames;
+        }
+        if self.copy_on_select.is_none() {
+            self.copy_on_select = options.copy_on_select;
+        }
+        if self.simplified_ui.is_none() {
+            self.simplified_ui = options.simplified_ui;
+        }
+        self.with_wizard_defaults()
     }
 }
 

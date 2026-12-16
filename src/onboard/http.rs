@@ -2,6 +2,10 @@ use super::copy::{self, ContinueKind};
 use super::{WizardEnd, persist_finished};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 use zellij_utils::cli::CliArgs;
 use zellij_utils::input::user_prefs::{UserPrefs, resolve_prefs_path_for_write};
 
@@ -13,7 +17,7 @@ pub fn run(opts: &CliArgs) -> WizardEnd {
             return WizardEnd::Failed(1);
         },
     };
-    let prefs = match UserPrefs::load_for_wizard(&path) {
+    let prefs = match UserPrefs::load_for_wizard_with_kdl(&path, opts) {
         Ok(prefs) => prefs,
         Err(error) => {
             eprintln!("{error}");
@@ -47,30 +51,57 @@ pub fn bind_loopback() -> io::Result<(TcpListener, String)> {
 }
 
 pub fn serve_until_done(listener: &TcpListener, opts: &CliArgs, seed: &UserPrefs) -> WizardEnd {
-    let mut prefs = seed.clone();
+    if let Err(error) = listener.set_nonblocking(true) {
+        eprintln!("could not configure onboard listener: {error}");
+        return WizardEnd::Failed(1);
+    }
+    let (sender, receiver) = mpsc::channel();
+    let terminal_claimed = Arc::new(AtomicBool::new(false));
     loop {
-        let (mut stream, peer) = match listener.accept() {
-            Ok(pair) => pair,
+        if let Ok(result) = receiver.try_recv() {
+            if let HandleResult::Done(end) = result {
+                return end;
+            }
+        }
+        match listener.accept() {
+            Ok((mut stream, peer)) if !peer.ip().is_loopback() => {
+                if let Err(error) = write_http(
+                    &mut stream,
+                    403,
+                    "text/plain; charset=utf-8",
+                    "loopback only",
+                ) {
+                    eprintln!("could not reject non-loopback onboard request: {error}");
+                    return WizardEnd::Failed(1);
+                }
+            },
+            Ok((stream, _peer)) => {
+                if let Err(error) = stream.set_nonblocking(false) {
+                    eprintln!(
+                        "could not restore blocking mode on accepted onboard client: {error}"
+                    );
+                    return WizardEnd::Failed(1);
+                }
+                let sender = sender.clone();
+                let opts = opts.clone();
+                let mut prefs = seed.clone();
+                let terminal_claimed = terminal_claimed.clone();
+                std::thread::spawn(move || {
+                    let _ =
+                        sender.send(handle_client(stream, &opts, &mut prefs, &terminal_claimed));
+                });
+            },
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                match receiver.recv_timeout(Duration::from_millis(25)) {
+                    Ok(HandleResult::Done(end)) => return end,
+                    Ok(HandleResult::Continue) | Err(mpsc::RecvTimeoutError::Timeout) => {},
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {},
+                }
+            },
             Err(error) => {
                 eprintln!("onboard form accept failed: {error}");
                 return WizardEnd::Failed(1);
             },
-        };
-        if !peer.ip().is_loopback() {
-            if let Err(error) = write_http(
-                &mut stream,
-                403,
-                "text/plain; charset=utf-8",
-                "loopback only",
-            ) {
-                eprintln!("could not reject non-loopback onboard request: {error}");
-                return WizardEnd::Failed(1);
-            }
-            continue;
-        }
-        match handle_client(stream, opts, &mut prefs) {
-            HandleResult::Continue => {},
-            HandleResult::Done(end) => return end,
         }
     }
 }
@@ -80,7 +111,12 @@ enum HandleResult {
     Done(WizardEnd),
 }
 
-fn handle_client(mut stream: TcpStream, opts: &CliArgs, prefs: &mut UserPrefs) -> HandleResult {
+fn handle_client(
+    mut stream: TcpStream,
+    opts: &CliArgs,
+    prefs: &mut UserPrefs,
+    terminal_claimed: &AtomicBool,
+) -> HandleResult {
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
@@ -128,6 +164,9 @@ fn handle_client(mut stream: TcpStream, opts: &CliArgs, prefs: &mut UserPrefs) -
             };
             if request.path == "/cancel" || form.get("action").map(String::as_str) == Some("cancel")
             {
+                if !claim_terminal(terminal_claimed) {
+                    return already_completed(&mut stream);
+                }
                 let html = cancel_html();
                 if let Err(error) = write_http(&mut stream, 200, "text/html; charset=utf-8", &html)
                 {
@@ -148,6 +187,9 @@ fn handle_client(mut stream: TcpStream, opts: &CliArgs, prefs: &mut UserPrefs) -
                     return HandleResult::Done(WizardEnd::Failed(1));
                 }
                 return HandleResult::Continue;
+            }
+            if !claim_terminal(terminal_claimed) {
+                return already_completed(&mut stream);
             }
             match persist_finished(opts, prefs.clone()) {
                 Ok(path) => {
@@ -260,6 +302,27 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|index| index + 4)
 }
 
+fn claim_terminal(terminal_claimed: &AtomicBool) -> bool {
+    terminal_claimed
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+fn already_completed(stream: &mut TcpStream) -> HandleResult {
+    match write_http(
+        stream,
+        409,
+        "text/plain; charset=utf-8",
+        "onboard form already completed",
+    ) {
+        Ok(()) => HandleResult::Continue,
+        Err(error) => {
+            eprintln!("could not report completed onboard form: {error}");
+            HandleResult::Done(WizardEnd::Failed(1))
+        },
+    }
+}
+
 fn write_http(
     stream: &mut TcpStream,
     status: u16,
@@ -271,6 +334,7 @@ fn write_http(
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         500 => "Internal Server Error",
         _ => "OK",
     };
@@ -318,10 +382,13 @@ fn percent_decode(input: &str) -> io::Result<String> {
                 i += 1;
             },
             b'%' if i + 2 < bytes.len() => {
-                let hex = &input[i + 1..i + 3];
-                let value = u8::from_str_radix(hex, 16).map_err(|_| {
+                let high = hex_value(bytes[i + 1]).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid percent escape")
                 })?;
+                let low = hex_value(bytes[i + 2]).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid percent escape")
+                })?;
+                let value = (high << 4) | low;
                 out.push(value);
                 i += 3;
             },
@@ -339,6 +406,15 @@ fn percent_decode(input: &str) -> io::Result<String> {
     }
     String::from_utf8(out)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "form field is not utf-8"))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn apply_form(

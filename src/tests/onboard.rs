@@ -255,6 +255,102 @@ fn http_rejects_duplicate_fields_without_writing() {
 }
 
 #[test]
+fn http_rejects_invalid_percent_encoding_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.path().to_path_buf()),
+        ..CliArgs::default()
+    };
+    let (listener, url) = http::bind_loopback().expect("bind loopback");
+    let server_opts = opts.clone();
+    let seed = UserPrefs::default();
+    let server = thread::spawn(move || http::serve_until_done(&listener, &server_opts, &seed));
+    let (status, body) = http_call(&url, "POST", "/", "action=finish&theme=%G0");
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("invalid percent escape"), "{body}");
+    let (_, body) = http_call(&url, "POST", "/", "action=cancel");
+    assert!(body.contains("Cancelled"), "{body}");
+    assert_eq!(server.join().unwrap(), onboard::WizardEnd::Cancelled);
+}
+
+#[test]
+fn http_finish_defaults_preserve_kdl_values_when_toml_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.kdl"),
+        "theme \"monochrome\"\nsimplified_ui true\n",
+    )
+    .unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.path().to_path_buf()),
+        ..CliArgs::default()
+    };
+    let seed =
+        UserPrefs::load_for_wizard_with_kdl(&dir.path().join(USER_PREFS_FILE_NAME), &opts).unwrap();
+    assert_eq!(seed.theme.as_deref(), Some("monochrome"));
+    assert_eq!(seed.simplified_ui, Some(true));
+
+    let (listener, url) = http::bind_loopback().expect("bind loopback");
+    let server_opts = opts.clone();
+    let server = thread::spawn(move || http::serve_until_done(&listener, &server_opts, &seed));
+    let (status, body) = http_call(&url, "POST", "/", "action=finish");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(server.join().unwrap(), onboard::WizardEnd::Finished);
+    let saved = load(&dir.path().join(USER_PREFS_FILE_NAME)).unwrap();
+    assert_eq!(saved.theme.as_deref(), Some("monochrome"));
+    assert_eq!(saved.simplified_ui, Some(true));
+}
+
+#[test]
+fn idle_http_client_does_not_block_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.path().to_path_buf()),
+        ..CliArgs::default()
+    };
+    let (listener, url) = http::bind_loopback().expect("bind loopback");
+    let server_opts = opts.clone();
+    let seed = UserPrefs::default();
+    let server = thread::spawn(move || http::serve_until_done(&listener, &server_opts, &seed));
+    let without_scheme = url.trim_start_matches("http://").trim_end_matches('/');
+    let _idle = TcpStream::connect(without_scheme).expect("open idle connection");
+    let (status, body) = http_call(&url, "POST", "/", "action=cancel");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(server.join().unwrap(), onboard::WizardEnd::Cancelled);
+}
+
+#[test]
+fn http_handles_delayed_request_fragments() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.path().to_path_buf()),
+        ..CliArgs::default()
+    };
+    let (listener, url) = http::bind_loopback().expect("bind loopback");
+    let server_opts = opts.clone();
+    let seed = UserPrefs::default();
+    let server = thread::spawn(move || http::serve_until_done(&listener, &server_opts, &seed));
+    let without_scheme = url.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(without_scheme).expect("connect loopback onboard form");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\n\r\naction=cancel";
+    let split = request.len() / 2;
+    stream.write_all(&request.as_bytes()[..split]).unwrap();
+    stream.flush().unwrap();
+    thread::sleep(Duration::from_millis(50));
+    stream.write_all(&request.as_bytes()[split..]).unwrap();
+    stream.flush().unwrap();
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains("Cancelled"), "{response}");
+    assert_eq!(server.join().unwrap(), onboard::WizardEnd::Cancelled);
+}
+
+#[test]
 fn http_finish_invalid_toml_surfaces_path_and_cause() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(USER_PREFS_FILE_NAME);
