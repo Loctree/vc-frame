@@ -1460,7 +1460,7 @@ enum SessionRailRowKind {
         tab_position: usize,
     },
     /// Rail `+` under the lowest session: open a project that is not among
-    /// the live sessions (decyzja Macieja 2026-10-05).
+    /// the live sessions.
     OpenProject,
 }
 
@@ -1674,9 +1674,7 @@ fn format_process_tab_rail_entry_with_label(
     name: &str,
     command_label: Option<(&str, Option<char>)>,
 ) -> String {
-    // Decyzja Macieja 2026-10-05: an inactive tab row carries ○, the same
-    // chip pair the topbar speaks — never a bare `·` (that glyph stays the
-    // diagnostics separator).
+    // Use the same inactive marker as the top bar.
     let focus = if tab.is_active { "◉" } else { "○" };
     let announced_activity =
         tab.native_tab_activity(command_label.map(|(_, frame)| frame.is_some()));
@@ -1909,11 +1907,7 @@ fn session_rail_rows_with_truth(
         }
     }
     rows.extend(session_rail_session_rows(sessions, mode));
-    // Decyzja Macieja 2026-10-05: an Open Project affordance on the rail.
-    // Placement was left to me: under the lowest session, where the add
-    // control reads as the list's next slot and the `^g LOCK` hint plane stays
-    // clean. Ordinary ASCII and a short action label also fit a six-cell rail.
-    // Click → in-frame filepicker → the folder becomes a new workspace.
+    // Keep Open Project below the last session and clear of the lock hint.
     rows.push(SessionRailRow {
         kind: SessionRailRowKind::OpenProject,
         text: "+ Open".to_owned(),

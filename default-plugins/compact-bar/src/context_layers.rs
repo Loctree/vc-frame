@@ -19,7 +19,7 @@ impl ContextLayer {
         if pane.is_plugin {
             let chrome = pane.plugin_url.as_deref().and_then(panels_chrome_plugin);
             if chrome == Some("session-manager") {
-                // Zgłoszenie Macieja 2026-10-05: launching one tool must not
+                // Opening a tool must not
                 // surface the whole floating stack. The floating session
                 // dialogue is a context tool like Quick cmd or the Composer —
                 // one visible layer at a time. The rail and the dashboard are
@@ -163,8 +163,7 @@ mod tests {
 
     #[test]
     fn quick_cmd_entry_hides_the_floating_session_picker() {
-        // Zgłoszenie Macieja 2026-10-05: opening Quick cmd must surface only
-        // Quick cmd, never the whole floating stack.
+        // Quick cmd should be the only visible floating layer.
         assert_eq!(
             competing_layers(
                 &[session_picker(7, true), tool(1, QUICK_CMD_PANE_NAME)],

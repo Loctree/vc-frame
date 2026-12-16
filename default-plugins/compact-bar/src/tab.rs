@@ -286,8 +286,7 @@ pub fn tab_style_with_pane_count(
     }
     // Grapheme-safe soft truncate so long tab titles never explode Z2 width.
     tabname = truncate_display_width(&tabname, TAB_LABEL_MAX_COLS);
-    // Pane counts stay data-only (decyzja Macieja 2026-10-05): the host keeps
-    // publishing them, but a tab chip never renders a " (N)" suffix.
+    // Pane counts do not affect the displayed tab name.
     if tab.is_fullscreen_active {
         tabname.push_str(" (FULLSCREEN)");
     } else if tab.is_sync_panes_active {
@@ -926,8 +925,6 @@ mod tests {
     }
     #[test]
     fn pane_count_is_never_rendered_and_close_hit_width_is_stable() {
-        // Decyzja Macieja 2026-10-05: no " (N)" suffix on tab chips, whatever
-        // the host publishes. The count stays data-only.
         for count in [None, Some(0), Some(3)] {
             let tab = TabInfo {
                 active: true,
