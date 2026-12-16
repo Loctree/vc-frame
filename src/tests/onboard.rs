@@ -226,6 +226,35 @@ fn http_finish_keeps_custom_theme() {
 }
 
 #[test]
+fn http_rejects_duplicate_fields_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.path().to_path_buf()),
+        ..CliArgs::default()
+    };
+    let (listener, url) = http::bind_loopback().expect("bind loopback");
+    let seed = UserPrefs::default();
+    let server_opts = opts.clone();
+    let server = thread::spawn(move || http::serve_until_done(&listener, &server_opts, &seed));
+
+    let (status, body) = http_call(
+        &url,
+        "POST",
+        "/",
+        "action=finish&theme=dracula&theme=tokyo-night",
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("duplicate form field: theme"), "{body}");
+    let (_, body) = http_call(&url, "POST", "/", "action=cancel");
+    assert!(body.contains("Cancelled"), "{body}");
+    assert_eq!(
+        server.join().expect("server thread"),
+        onboard::WizardEnd::Cancelled
+    );
+    assert!(!dir.path().join(USER_PREFS_FILE_NAME).exists());
+}
+
+#[test]
 fn http_finish_invalid_toml_surfaces_path_and_cause() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(USER_PREFS_FILE_NAME);
