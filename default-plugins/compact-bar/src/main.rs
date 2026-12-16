@@ -1497,8 +1497,8 @@ fn focused_terminal_scroll_target(
 /// Commands run in-pane; the operator inspects output without the float dying.
 fn quick_cmd_coordinates() -> Option<FloatingPaneCoordinates> {
     FloatingPaneCoordinates::new(
-        Some("18%".to_owned()),
-        Some("65%".to_owned()),
+        Some("36%".to_owned()),
+        Some("1".to_owned()),
         Some("64%".to_owned()),
         Some("28%".to_owned()),
         Some(false),
@@ -1689,8 +1689,8 @@ impl NewTabHost for ZellijNewTabHost {
     }
 }
 
-/// Quick cmd: non-ephemeral floating *terminal* at a fixed lower-center
-/// footprint (spec 1.2 §C). Interactive terminal — not a command-pane ticket —
+/// Quick cmd: non-ephemeral floating *terminal* at the upper right.
+/// Interactive terminal — not a command-pane ticket —
 /// so there is no "Process will run in separated pane" chrome and the pane
 /// survives after each command. Prefer the installed `vc-quick-cmd.sh` banner
 /// wrapper when present; otherwise open a plain login shell on `.`.
@@ -3606,6 +3606,16 @@ mod transient_dimension_guard_tests {
         );
         assert_eq!(host.hidden, vec![17]);
         assert_eq!(host.open_count, 0, "never a second console");
+    }
+
+    #[test]
+    fn quick_cmd_opens_below_the_bar_at_the_right_edge() {
+        use zellij_utils::input::layout::PercentOrFixed::{Fixed, Percent};
+        let position = quick_cmd_coordinates().unwrap();
+        assert_eq!(position.x, Some(Percent(36)));
+        assert_eq!(position.y, Some(Fixed(1)));
+        assert_eq!(position.width, Some(Percent(64)));
+        assert_eq!(position.pinned, Some(false));
     }
 
     #[test]

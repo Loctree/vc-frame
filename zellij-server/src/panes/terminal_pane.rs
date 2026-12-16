@@ -330,6 +330,16 @@ impl Pane for TerminalPane {
     fn get_pane_default_colors(&self) -> (Option<String>, Option<String>) {
         self.grid.get_pane_default_color_strings()
     }
+    fn osc7_payload(&self) -> Option<&str> {
+        self.grid.osc7_payload()
+    }
+    fn synchronized_render_deadline(&self) -> Option<std::time::Instant> {
+        if self.should_render() && self.get_content_rows() > 0 && self.get_content_columns() > 0 {
+            self.grid.synchronized_render_deadline()
+        } else {
+            None
+        }
+    }
     fn render(
         &mut self,
         _client_id: Option<ClientId>,

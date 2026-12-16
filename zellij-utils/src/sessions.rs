@@ -1210,6 +1210,17 @@ pub fn print_sessions(
             b.1.cmp(&a.1)
         }
     });
+    if !short && !no_formatting {
+        let (summaries, _) =
+            crate::session_fleet::summarize_sessions_default(&sessions, &curr_session);
+        for summary in &summaries {
+            println!(
+                "{}",
+                crate::session_fleet::format_agent_aware_session_line(summary)
+            );
+        }
+        return;
+    }
     sessions
         .iter()
         .for_each(|(session_name, timestamp, is_dead)| {
@@ -1227,20 +1238,6 @@ pub fn print_sessions(
                 };
                 let timestamp = format!("[Created {} ago]", format_duration(*timestamp));
                 println!("{} {} {}", session_name, timestamp, suffix);
-            } else {
-                let formatted_session_name = format!("\u{1b}[32;1m{}\u{1b}[m", session_name);
-                let suffix = if curr_session == *session_name {
-                    "(current)".to_string()
-                } else if *is_dead {
-                    "(\u{1b}[31;1mEXITED\u{1b}[m - attach to resurrect)".to_string()
-                } else {
-                    String::new()
-                };
-                let timestamp = format!(
-                    "[Created \u{1b}[35;1m{}\u{1b}[m ago]",
-                    format_duration(*timestamp)
-                );
-                println!("{} {} {}", formatted_session_name, timestamp, suffix);
             }
         })
 }

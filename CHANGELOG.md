@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+## [4.6.2] - 2026-12-09
+
+- Preserve partial CSI, SGR mouse, UTF-8, and bracketed-paste byte alignment across stdin reads and WebSocket frames (`KittyKeyboardParser::feed_ordered` + `InputParser::parse_with_consumed` per-event `current_buffer.drain(..take)`), eliminating dropped/garbled characters and truncated pastes during simultaneous mouse tracking or TUI animation.
+- Consume host terminal focus reports (`CSI I` / `CSI O`) as `InputEvent::FocusGained` / `FocusLost` in both native and web terminal parsers so external focus transitions never leak literal `I`/`O` or `Alt+[` keystrokes into active panes.
+- Exit cleanly via `HostTerminalClosed` when client `stdin` reaches EOF instead of spinning on 0-byte reads, wake stalled DECSET 2026 synchronized-output deadlines via `BackgroundJob::RenderToClientsAt`, skip redundant screen redraws on read-only CLI actions (`list-panes`, `dump-screen`, `dump-layout`), and store embedded asset bytes as `&'static [u8]` to save ~17.6 MB of heap per server.
+- Port wire-compatible upstream terminal fidelity and session-resurrection fixes (`CONTRACT_VERSION` preserved): ignore `XTSAVE`/`XTRESTORE` mode sequences, wrap lines at `DECSTBM` bottom scroll margins with accurate hyperlink offsets, pad `CUF` cursor movement, compute CJK wide-character erase and `ECH` background widths accurately, reject C0/C1 control bytes in `OSC 7` CWD paths, reap `copy_command` children without killing X11/Wayland clipboard owners, complete mouse selection copy on release inside mouse-tracking panes, clear `mouse_gesture_owner` on tab switch, skip parsing cached resurrection layouts when attaching to live sessions, and serialize `global_cwd` per tab.
+- Enrich human-formatted `vc-frame list-sessions` (`vc-frame ls`) with live pane agent counts (`N/M agents` or `idle`), connected client counts, active `x9bus` channel bindings (`[chN Name]`), and compact session age while keeping `--no-formatting` and `--short` byte-identical; add `tools/vc-session-bounce.py` for non-destructive fleet snapshots and dead-worker resurrection.
+- Harden `vc-frame web` with 30s/45s WebSocket Ping/Pong heartbeats on `/ws/control` and `/ws/terminal`, coalesced concurrent frontend auth checks, optional `config_file_path` handling, and an authenticated Fleet & Centrala Control Panel at `/fleet` (`GET /api/fleet/status`, schema `vc.frame.web-fleet-status.v1`) uniting `vc-frame` sessions, `x9bus` ch1–9 liveness, Vibecrafted Control Plane runs, and Centrala bridge snapshots (`VC_CENTRALA_SNAPSHOT_PATH`) under strict `default-src 'self'` CSP.
+
 ## [4.6.1] - 2026-11-27
 
 - Admit an unbundled Darwin Runtime Pack. Vibecrafted 4.6.0 ships its macOS Runtime Pack without a Frame engine and delegates `bin/vc-frame` to this product; 4.6.0 compared the running engine with that wrapper and refused every project with "this Frame engine does not belong to the selected Runtime Pack". The engine is now resolved through the runtime's own `external_products.py frame`, with the same physical-path checks.

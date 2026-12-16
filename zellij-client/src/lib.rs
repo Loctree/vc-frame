@@ -468,6 +468,7 @@ pub(crate) enum InputInstruction {
         token: u32,
         reply_bytes: Vec<u8>,
     },
+    HostTerminalClosed,
     Exit,
 }
 
