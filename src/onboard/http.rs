@@ -2,11 +2,8 @@ use super::copy::{self, ContinueKind};
 use super::{WizardEnd, persist_finished};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::time::Duration;
 use zellij_utils::cli::CliArgs;
 use zellij_utils::input::user_prefs::{UserPrefs, resolve_prefs_path_for_write};
-
-const MAX_BODY_BYTES: usize = 64 * 1024;
 
 pub fn run(opts: &CliArgs) -> WizardEnd {
     let path = match resolve_prefs_path_for_write(opts) {
@@ -60,12 +57,15 @@ pub fn serve_until_done(listener: &TcpListener, opts: &CliArgs, seed: &UserPrefs
             },
         };
         if !peer.ip().is_loopback() {
-            let _ = write_http(
+            if let Err(error) = write_http(
                 &mut stream,
                 403,
                 "text/plain; charset=utf-8",
                 "loopback only",
-            );
+            ) {
+                eprintln!("could not reject non-loopback onboard request: {error}");
+                return WizardEnd::Failed(1);
+            }
             continue;
         }
         match handle_client(stream, opts, &mut prefs) {
@@ -81,17 +81,18 @@ enum HandleResult {
 }
 
 fn handle_client(mut stream: TcpStream, opts: &CliArgs, prefs: &mut UserPrefs) -> HandleResult {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
-            let _ = write_http(
+            if let Err(response_error) = write_http(
                 &mut stream,
                 400,
                 "text/plain; charset=utf-8",
                 &error.to_string(),
-            );
+            ) {
+                eprintln!("could not report invalid onboard request: {response_error}");
+                return HandleResult::Done(WizardEnd::Failed(1));
+            }
             return HandleResult::Continue;
         },
     };
@@ -101,39 +102,82 @@ fn handle_client(mut stream: TcpStream, opts: &CliArgs, prefs: &mut UserPrefs) -
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| "config.toml".to_owned());
             let html = form_html(prefs, &path);
-            let _ = write_http(&mut stream, 200, "text/html; charset=utf-8", &html);
-            HandleResult::Continue
-        },
-        ("POST", "/") | ("POST", "/finish") | ("POST", "/cancel") => {
-            let form = parse_form(&request.body);
-            if request.path == "/cancel" || form.get("action").map(String::as_str) == Some("cancel")
-            {
-                let html = cancel_html();
-                let _ = write_http(&mut stream, 200, "text/html; charset=utf-8", &html);
-                let _ = stream.flush();
-                eprintln!("Cancelled. Nothing was written.");
-                return HandleResult::Done(WizardEnd::Cancelled);
-            }
-            apply_form(prefs, &form);
-            match persist_finished(opts, prefs.clone()) {
-                Ok(path) => {
-                    let html = finish_html(&path.display().to_string());
-                    let _ = write_http(&mut stream, 200, "text/html; charset=utf-8", &html);
-                    let _ = stream.flush();
-                    HandleResult::Done(WizardEnd::Finished)
-                },
+            match write_http(&mut stream, 200, "text/html; charset=utf-8", &html) {
+                Ok(()) => HandleResult::Continue,
                 Err(error) => {
-                    eprintln!("{error}");
-                    let html = error_html(&error.to_string());
-                    let _ = write_http(&mut stream, 500, "text/html; charset=utf-8", &html);
-                    let _ = stream.flush();
+                    eprintln!("could not write onboard form: {error}");
                     HandleResult::Done(WizardEnd::Failed(1))
                 },
             }
         },
-        _ => {
-            let _ = write_http(&mut stream, 404, "text/plain; charset=utf-8", "not found");
-            HandleResult::Continue
+        ("POST", "/") | ("POST", "/finish") | ("POST", "/cancel") => {
+            let form = match parse_form(&request.body) {
+                Ok(form) => form,
+                Err(error) => {
+                    if let Err(response_error) = write_http(
+                        &mut stream,
+                        400,
+                        "text/plain; charset=utf-8",
+                        &error.to_string(),
+                    ) {
+                        eprintln!("could not report invalid onboard form: {response_error}");
+                        return HandleResult::Done(WizardEnd::Failed(1));
+                    }
+                    return HandleResult::Continue;
+                },
+            };
+            if request.path == "/cancel" || form.get("action").map(String::as_str) == Some("cancel")
+            {
+                let html = cancel_html();
+                if let Err(error) = write_http(&mut stream, 200, "text/html; charset=utf-8", &html)
+                {
+                    eprintln!("could not confirm onboard cancellation: {error}");
+                    return HandleResult::Done(WizardEnd::Failed(1));
+                }
+                eprintln!("Cancelled. Nothing was written.");
+                return HandleResult::Done(WizardEnd::Cancelled);
+            }
+            if let Err(error) = apply_form(prefs, &form) {
+                if let Err(response_error) = write_http(
+                    &mut stream,
+                    400,
+                    "text/plain; charset=utf-8",
+                    &error.to_string(),
+                ) {
+                    eprintln!("could not report invalid onboard preferences: {response_error}");
+                    return HandleResult::Done(WizardEnd::Failed(1));
+                }
+                return HandleResult::Continue;
+            }
+            match persist_finished(opts, prefs.clone()) {
+                Ok(path) => {
+                    let html = finish_html(&path.display().to_string());
+                    match write_http(&mut stream, 200, "text/html; charset=utf-8", &html) {
+                        Ok(()) => HandleResult::Done(WizardEnd::Finished),
+                        Err(error) => {
+                            eprintln!("could not confirm saved onboard preferences: {error}");
+                            HandleResult::Done(WizardEnd::Failed(1))
+                        },
+                    }
+                },
+                Err(error) => {
+                    eprintln!("{error}");
+                    let html = error_html(&error.to_string());
+                    if let Err(response_error) =
+                        write_http(&mut stream, 500, "text/html; charset=utf-8", &html)
+                    {
+                        eprintln!("could not report preference write failure: {response_error}");
+                    }
+                    HandleResult::Done(WizardEnd::Failed(1))
+                },
+            }
+        },
+        _ => match write_http(&mut stream, 404, "text/plain; charset=utf-8", "not found") {
+            Ok(()) => HandleResult::Continue,
+            Err(error) => {
+                eprintln!("could not report unknown onboard route: {error}");
+                HandleResult::Done(WizardEnd::Failed(1))
+            },
         },
     }
 }
@@ -153,12 +197,6 @@ fn read_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
             break;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > MAX_BODY_BYTES + 8192 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "onboard form request is too large",
-            ));
-        }
         if let Some(header_end) = find_header_end(&buf) {
             let (header, rest) = buf.split_at(header_end);
             let header = std::str::from_utf8(header).map_err(|_| {
@@ -182,14 +220,10 @@ fn read_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
             for line in lines {
                 let lower = line.to_ascii_lowercase();
                 if let Some(value) = lower.strip_prefix("content-length:") {
-                    content_length = value.trim().parse().unwrap_or(0);
+                    content_length = value.trim().parse().map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid content-length")
+                    })?;
                 }
-            }
-            if content_length > MAX_BODY_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "onboard form body is too large",
-                ));
             }
             let mut body = rest.to_vec();
             while body.len() < content_length {
@@ -199,8 +233,15 @@ fn read_request(stream: &mut TcpStream) -> io::Result<HttpRequest> {
                 }
                 body.extend_from_slice(&tmp[..n]);
             }
-            body.truncate(content_length);
-            let body = String::from_utf8_lossy(&body).into_owned();
+            if body.len() != content_length {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "incomplete onboard form body",
+                ));
+            }
+            let body = String::from_utf8(body).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "onboard form body is not utf-8")
+            })?;
             return Ok(HttpRequest { method, path, body });
         }
         if n < tmp.len() && buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -247,21 +288,26 @@ fn write_http(
     stream.flush()
 }
 
-fn parse_form(body: &str) -> std::collections::BTreeMap<String, String> {
+fn parse_form(body: &str) -> io::Result<std::collections::BTreeMap<String, String>> {
     let mut map = std::collections::BTreeMap::new();
     for pair in body.split('&') {
         if pair.is_empty() {
             continue;
         }
         let mut parts = pair.splitn(2, '=');
-        let key = percent_decode(parts.next().unwrap_or(""));
-        let value = percent_decode(parts.next().unwrap_or(""));
-        map.insert(key, value);
+        let key = percent_decode(parts.next().unwrap_or(""))?;
+        let value = percent_decode(parts.next().unwrap_or(""))?;
+        if map.insert(key.clone(), value).is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate form field: {key}"),
+            ));
+        }
     }
-    map
+    Ok(map)
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> io::Result<String> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -273,13 +319,17 @@ fn percent_decode(input: &str) -> String {
             },
             b'%' if i + 2 < bytes.len() => {
                 let hex = &input[i + 1..i + 3];
-                if let Ok(value) = u8::from_str_radix(hex, 16) {
-                    out.push(value);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
+                let value = u8::from_str_radix(hex, 16).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid percent escape")
+                })?;
+                out.push(value);
+                i += 3;
+            },
+            b'%' => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete percent escape",
+                ));
             },
             other => {
                 out.push(other);
@@ -287,15 +337,34 @@ fn percent_decode(input: &str) -> String {
             },
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "form field is not utf-8"))
 }
 
-fn apply_form(prefs: &mut UserPrefs, form: &std::collections::BTreeMap<String, String>) {
+fn apply_form(
+    prefs: &mut UserPrefs,
+    form: &std::collections::BTreeMap<String, String>,
+) -> io::Result<()> {
+    for key in form.keys() {
+        if !matches!(
+            key.as_str(),
+            "action" | "theme" | "mouse_mode" | "pane_frames" | "copy_on_select" | "simplified_ui"
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown form field: {key}"),
+            ));
+        }
+    }
     if let Some(theme) = form.get("theme") {
         let theme = theme.trim();
-        if !theme.is_empty() {
-            prefs.theme = Some(theme.to_owned());
+        if theme.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "theme must not be empty",
+            ));
         }
+        prefs.theme = Some(theme.to_owned());
     }
     prefs.mouse_mode = Some(form_bool(form, "mouse_mode", prefs.display_mouse_mode()));
     prefs.pane_frames = Some(form_bool(form, "pane_frames", prefs.display_pane_frames()));
@@ -309,6 +378,7 @@ fn apply_form(prefs: &mut UserPrefs, form: &std::collections::BTreeMap<String, S
         "simplified_ui",
         prefs.display_simplified_ui(),
     ));
+    Ok(())
 }
 
 fn form_bool(form: &std::collections::BTreeMap<String, String>, key: &str, default: bool) -> bool {
@@ -359,14 +429,15 @@ fn form_html(prefs: &UserPrefs, path: &str) -> String {
 <pre>{konf}</pre>
 <form method="post" action="/">
 <label>Theme
-<select name="theme">
+<input name="theme" list="native-themes" value="{theme}" required>
+<datalist id="native-themes">
 {theme_options}
-</select>
+</datalist>
 </label>
-<label><input type="hidden" name="mouse_mode" value="false"><input type="checkbox" name="mouse_mode" value="true"{mouse}> Mouse mode</label>
-<label><input type="hidden" name="pane_frames" value="false"><input type="checkbox" name="pane_frames" value="true"{frames}> Pane frames</label>
-<label><input type="hidden" name="copy_on_select" value="false"><input type="checkbox" name="copy_on_select" value="true"{copy}> Copy on select</label>
-<label><input type="hidden" name="simplified_ui" value="false"><input type="checkbox" name="simplified_ui" value="true"{simple}> Simplified UI</label>
+<label>Mouse mode <select name="mouse_mode">{mouse}</select></label>
+<label>Pane frames <select name="pane_frames">{frames}</select></label>
+<label>Copy on select <select name="copy_on_select">{copy}</select></label>
+<label>Simplified UI <select name="simplified_ui">{simple}</select></label>
 <section>
 <h2>4. Quick start</h2>
 <pre>{quick}</pre>
@@ -388,10 +459,11 @@ fn form_html(prefs: &UserPrefs, path: &str) -> String {
             std::path::Path::new(path),
             ContinueKind::ExitAfterWrite
         )),
-        mouse = checked(prefs.display_mouse_mode()),
-        frames = checked(prefs.display_pane_frames()),
-        copy = checked(prefs.display_copy_on_select()),
-        simple = checked(prefs.display_simplified_ui()),
+        mouse = bool_options(prefs.display_mouse_mode()),
+        frames = bool_options(prefs.display_pane_frames()),
+        copy = bool_options(prefs.display_copy_on_select()),
+        simple = bool_options(prefs.display_simplified_ui()),
+        theme = escape_html(prefs.display_theme()),
     )
 }
 
@@ -453,8 +525,12 @@ fn selected(current: &str, value: &str) -> &'static str {
     if current == value { " selected" } else { "" }
 }
 
-fn checked(value: bool) -> &'static str {
-    if value { " checked" } else { "" }
+fn bool_options(value: bool) -> &'static str {
+    if value {
+        "<option value=\"true\" selected>Enabled</option><option value=\"false\">Disabled</option>"
+    } else {
+        "<option value=\"true\">Enabled</option><option value=\"false\" selected>Disabled</option>"
+    }
 }
 
 fn escape_html(input: &str) -> String {

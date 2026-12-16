@@ -19,6 +19,49 @@ pub const USER_PREFS_FILE_NAME: &str = "config.toml";
 pub const USER_PREFS_VERSION: u32 = 1;
 pub const THEME_GRAYSCALE: &str = "grayscale";
 pub const THEME_TOKYO_NIGHT: &str = "tokyo-night";
+pub const NATIVE_THEMES: &[&str] = &[
+    THEME_GRAYSCALE,
+    "ansi",
+    "ao",
+    "atelier-sulphurpool",
+    "ayu-dark",
+    "ayu-light",
+    "ayu-mirage",
+    "blade-runner",
+    "catppuccin-frappe",
+    "catppuccin-latte",
+    "catppuccin-macchiato",
+    "catppuccin-mocha",
+    "dayfox",
+    "dracula",
+    "flexoki-dark",
+    "gruber-darker",
+    "gruvbox-dark",
+    "gruvbox-light",
+    "iceberg-dark",
+    "iceberg-light",
+    "kanagawa",
+    "lucario",
+    "menace",
+    "molokai-dark",
+    "monochrome",
+    "night-owl",
+    "nightfox",
+    "nord",
+    "one-half-dark",
+    "onedark",
+    "pastel",
+    "pencil-light",
+    "retro-wave",
+    "solarized-dark",
+    "solarized-light",
+    "terafox",
+    THEME_TOKYO_NIGHT,
+    "tokyo-night-dark",
+    "tokyo-night-light",
+    "tokyo-night-storm",
+    "vesper",
+];
 
 #[derive(Debug, Error)]
 pub enum UserPrefsError {
@@ -75,7 +118,7 @@ impl UserPrefs {
     }
 
     pub fn theme_choices() -> &'static [&'static str] {
-        &[THEME_GRAYSCALE, THEME_TOKYO_NIGHT]
+        NATIVE_THEMES
     }
 
     /// Product choices plus a stored custom theme, so re-entry does not coerce it.
