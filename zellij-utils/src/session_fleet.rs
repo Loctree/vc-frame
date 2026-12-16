@@ -830,11 +830,11 @@ tabs {
     }
     tab {
         position 1
-        name "2 · Lena · agy · x9bus"
+        name "2 · Agent A · agy · x9bus"
     }
     tab {
         position 2
-        name "1 · Claude · claude · x9bus"
+        name "1 · Agent B · claude · x9bus"
     }
 }
 panes {
@@ -849,17 +849,17 @@ panes {
     pane {
         id 1
         is_plugin false
-        title "2 · Lena · agy · x9bus"
+        title "2 · Agent A · agy · x9bus"
         exited false
-        terminal_command "/usr/bin/env x9run resume agy --root /workspace/vetcoders/x9bus --session a8c17a7a-ea44-4165-ac14-4dabb1e2cbaa"
+        terminal_command "/usr/bin/env x9run resume agy --root /workspace/project-a --session 00000000-0000-4000-8000-0000000000a1"
         tab_position 1
     }
     pane {
         id 2
         is_plugin false
-        title "1 · Claude · claude · x9bus"
+        title "1 · Agent B · claude · x9bus"
         exited true
-        terminal_command "/usr/bin/env vibecrafted resume claude --repo /workspace/vetcoders/x9bus --session 11111111-2222-3333-4444-555555555555"
+        terminal_command "/usr/bin/env vibecrafted resume claude --repo /workspace/project-a --session 00000000-0000-4000-8000-0000000000b2"
         tab_position 2
     }
     pane {
@@ -916,7 +916,7 @@ web_client_count 0
         fs::create_dir_all(bridge_dir.join("leases")).unwrap();
         fs::write(
             bridge_dir.join("vc.agent-audience-binding.v1.json"),
-            r#"{"bindings":{"2":{"audience":"lena","display_name":"Lena","provider":"agy","provider_session_id":"a8c17a7a-ea44-4165-ac14-4dabb1e2cbaa"}}}"#,
+            r#"{"bindings":{"2":{"audience":"agent-a","display_name":"Agent A","provider":"agy","provider_session_id":"00000000-0000-4000-8000-0000000000a1"}}}"#,
         )
         .unwrap();
 
@@ -946,7 +946,7 @@ web_client_count 0
             String::from_utf8(strip_ansi_escapes::strip(line.as_bytes()).unwrap()).unwrap();
         assert_eq!(
             stripped,
-            "x9bus — 2 agents (1 alive) · 1 client [ch2 Lena] [5d 8h] (current)"
+            "x9bus — 2 agents (1 alive) · 1 client [ch2 Agent A] [5d 8h] (current)"
         );
 
         let dead_line = format_agent_aware_session_line(&summaries[1]);

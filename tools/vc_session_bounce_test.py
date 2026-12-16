@@ -40,11 +40,11 @@ tabs {
     }
     tab {
         position 1
-        name "2 · Lena · agy · x9bus"
+        name "2 · Agent A · agy · x9bus"
     }
     tab {
         position 2
-        name "1 · Claude · claude · x9bus"
+        name "1 · Agent B · claude · x9bus"
     }
 }
 panes {
@@ -59,17 +59,17 @@ panes {
     pane {
         id 1
         is_plugin false
-        title "2 · Lena · agy · x9bus"
+        title "2 · Agent A · agy · x9bus"
         exited false
-        terminal_command "/usr/bin/env x9run resume agy --root /workspace/vetcoders/x9bus --session a8c17a7a-ea44-4165-ac14-4dabb1e2cbaa"
+        terminal_command "/usr/bin/env x9run resume agy --root /workspace/project-a --session 00000000-0000-4000-8000-0000000000a1"
         tab_position 1
     }
     pane {
         id 2
         is_plugin false
-        title "1 · Claude · claude · x9bus"
+        title "1 · Agent B · claude · x9bus"
         exited true
-        terminal_command "/usr/bin/env vibecrafted resume claude --repo /workspace/vetcoders/x9bus --session 11111111-2222-3333-4444-555555555555"
+        terminal_command "/usr/bin/env vibecrafted resume claude --repo /workspace/project-a --session 00000000-0000-4000-8000-0000000000b2"
         tab_position 2
     }
     pane {
@@ -116,16 +116,16 @@ class VcSessionBounceTests(unittest.TestCase):
         )
         self.assertIsNone(launchpad)
 
-        lena = bounce.parse_agent_command(
+        agent_a = bounce.parse_agent_command(
             meta["panes"][1]["terminal_command"],
             meta["panes"][1]["title"],
         )
         self.assertEqual(
-            lena,
+            agent_a,
             {
                 "provider": "agy",
-                "provider_session_id": "a8c17a7a-ea44-4165-ac14-4dabb1e2cbaa",
-                "workspace": "/workspace/vetcoders/x9bus",
+                "provider_session_id": "00000000-0000-4000-8000-0000000000a1",
+                "workspace": "/workspace/project-a",
             },
         )
 
@@ -142,50 +142,50 @@ class VcSessionBounceTests(unittest.TestCase):
                 "schema": "vc.agent-audience-binding.v1",
                 "bindings": {
                     "2": {
-                        "audience": "lena",
-                        "display_name": "Lena",
+                        "audience": "agent-a",
+                        "display_name": "Agent A",
                         "provider": "agy",
-                        "provider_session_id": "a8c17a7a-ea44-4165-ac14-4dabb1e2cbaa",
+                        "provider_session_id": "00000000-0000-4000-8000-0000000000a1",
                     },
                     "7": {
-                        "audience": "adrian",
-                        "display_name": "Adrian",
+                        "audience": "agent-c",
+                        "display_name": "Agent C",
                         "provider": "agy",
-                        "provider_session_id": "f4099c08-c14f-4aa0-9653-9f9f3020fae4",
+                        "provider_session_id": "00000000-0000-4000-8000-0000000000c3",
                     },
                 },
             }
             (bridge / "vc.agent-audience-binding.v1.json").write_text(
                 json.dumps(bindings), encoding="utf-8"
             )
-            # Active live lease for Lena (using current PID so pid_is_alive == True)
-            (bridge / "leases/lena.json").write_text(
+            # Active live lease for Agent A (using current PID so pid_is_alive == True)
+            (bridge / "leases/agent-a.json").write_text(
                 json.dumps(
                     {
                         "active": True,
                         "bus": "/tmp/channel-2.jsonl",
                         "pid": os.getpid(),
                         "provider": "agy",
-                        "provider_session_id": "a8c17a7a-ea44-4165-ac14-4dabb1e2cbaa",
-                        "display_name": "Lena",
+                        "provider_session_id": "00000000-0000-4000-8000-0000000000a1",
+                        "display_name": "Agent A",
                         "frame": {"session": "x9bus", "pane_id": 1},
-                        "repository_root": "/workspace/vetcoders/x9bus",
+                        "repository_root": "/workspace/project-a",
                     }
                 ),
                 encoding="utf-8",
             )
-            # Dead lease tied to exited session `dead-repo` for Adrian
-            (bridge / "leases/adrian.json").write_text(
+            # Dead lease tied to exited session `dead-repo` for Agent C
+            (bridge / "leases/agent-c.json").write_text(
                 json.dumps(
                     {
                         "active": True,
                         "bus": "/tmp/channel-7.jsonl",
                         "pid": 999999,
                         "provider": "agy",
-                        "provider_session_id": "f4099c08-c14f-4aa0-9653-9f9f3020fae4",
-                        "display_name": "Adrian",
+                        "provider_session_id": "00000000-0000-4000-8000-0000000000c3",
+                        "display_name": "Agent C",
                         "frame": {"session": "dead-repo", "pane_id": 1},
-                        "repository_root": "/workspace/Loctree/aicx",
+                        "repository_root": "/workspace/project-b",
                     }
                 ),
                 encoding="utf-8",
@@ -203,7 +203,7 @@ class VcSessionBounceTests(unittest.TestCase):
 
             self.assertEqual(report["totals"]["sessions_live"], 2)
             self.assertEqual(report["totals"]["sessions_exited"], 1)
-            # x9bus has 2 agent panes (1 alive Lena, 1 dead Claude); dead-repo has 1 dead Adrian
+            # x9bus has 2 agent panes (1 alive Agent A, 1 dead Agent B); dead-repo has 1 dead Agent C
             self.assertEqual(report["totals"]["agents_total"], 3)
             self.assertEqual(report["totals"]["agents_alive"], 1)
             self.assertEqual(report["totals"]["agents_dead"], 2)
@@ -211,10 +211,10 @@ class VcSessionBounceTests(unittest.TestCase):
             dead_targets = bounce.collect_dead_targets(report)
             self.assertEqual(len(dead_targets), 2)
             resumed_sessions = {t["provider_session_id"] for t in dead_targets}
-            self.assertIn("11111111-2222-3333-4444-555555555555", resumed_sessions)
-            self.assertIn("f4099c08-c14f-4aa0-9653-9f9f3020fae4", resumed_sessions)
-            # Live Lena is NEVER in dead_targets
-            self.assertNotIn("a8c17a7a-ea44-4165-ac14-4dabb1e2cbaa", resumed_sessions)
+            self.assertIn("00000000-0000-4000-8000-0000000000b2", resumed_sessions)
+            self.assertIn("00000000-0000-4000-8000-0000000000c3", resumed_sessions)
+            # Live Agent A is NEVER in dead_targets
+            self.assertNotIn("00000000-0000-4000-8000-0000000000a1", resumed_sessions)
 
             snap_file = root / "snap.json"
             bounce.write_snapshot_atomic(snap_file, report)

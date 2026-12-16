@@ -400,7 +400,7 @@ def main():
                 assert all(not p["exited"] and not p["is_suppressed"] for p in chrome), chrome
         (out / "all-panes.json").write_text(json.dumps(inventories, indent=2))
         # Socket-owner roots give a fixture-only ancestry boundary. Never judge
-        # the Founder's unrelated Frame processes or use all-process kill.
+        # unrelated Frame processes or use all-process kill.
         owner_output = subprocess.check_output(["lsof", "-n", "-P", "-U", "-Fpn"], text=True)
         roots, current_pid = set(), None
         for line in owner_output.splitlines():
