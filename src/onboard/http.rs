@@ -356,6 +356,18 @@ fn apply_form(
             ));
         }
     }
+    if let Some(action) = form.get("action") {
+        if action != "finish" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unsupported form action: {action}"),
+            ));
+        }
+    }
+    let mouse_mode = form_bool(form, "mouse_mode", prefs.display_mouse_mode())?;
+    let pane_frames = form_bool(form, "pane_frames", prefs.display_pane_frames())?;
+    let copy_on_select = form_bool(form, "copy_on_select", prefs.display_copy_on_select())?;
+    let simplified_ui = form_bool(form, "simplified_ui", prefs.display_simplified_ui())?;
     if let Some(theme) = form.get("theme") {
         let theme = theme.trim();
         if theme.is_empty() {
@@ -366,26 +378,26 @@ fn apply_form(
         }
         prefs.theme = Some(theme.to_owned());
     }
-    prefs.mouse_mode = Some(form_bool(form, "mouse_mode", prefs.display_mouse_mode()));
-    prefs.pane_frames = Some(form_bool(form, "pane_frames", prefs.display_pane_frames()));
-    prefs.copy_on_select = Some(form_bool(
-        form,
-        "copy_on_select",
-        prefs.display_copy_on_select(),
-    ));
-    prefs.simplified_ui = Some(form_bool(
-        form,
-        "simplified_ui",
-        prefs.display_simplified_ui(),
-    ));
+    prefs.mouse_mode = Some(mouse_mode);
+    prefs.pane_frames = Some(pane_frames);
+    prefs.copy_on_select = Some(copy_on_select);
+    prefs.simplified_ui = Some(simplified_ui);
     Ok(())
 }
 
-fn form_bool(form: &std::collections::BTreeMap<String, String>, key: &str, default: bool) -> bool {
+fn form_bool(
+    form: &std::collections::BTreeMap<String, String>,
+    key: &str,
+    default: bool,
+) -> io::Result<bool> {
     match form.get(key).map(String::as_str) {
-        Some("true") | Some("on") | Some("1") => true,
-        Some("false") | Some("off") | Some("0") => false,
-        _ => default,
+        Some("true") | Some("on") | Some("1") => Ok(true),
+        Some("false") | Some("off") | Some("0") => Ok(false),
+        Some(value) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid boolean for {key}: {value}"),
+        )),
+        None => Ok(default),
     }
 }
 
