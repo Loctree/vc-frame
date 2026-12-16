@@ -104,12 +104,10 @@ arbitrarily positioned user panes. VOC's internal dialogs and empty-workspace
 onboarding are owned by the sibling Vibecrafted dashboard. Standalone CLI
 first-run onboarding is `vc-frame onboard` / `vc-frame onboard --web`.
 
-The diodes live in the resting mode only (LOCK when the base mode is locked,
-NORMAL otherwise) — action modes hand every column to the shortcut hints and
-keep just the swap-layout chip as arrangement context. On a narrow bar the
-segment degrades block by block (DISK, then MEM, then CPU, then the swap
-chip, then HEALTH; the fleet pulse goes last) instead of vanishing whole,
-and a two-cell seam always separates hints from statuses.
+The status bar shows resource usage in both Normal and Locked modes. Action
+modes reserve half the row for shortcuts. As space narrows the bar drops the
+center label, then CPU and memory before free disk space. The health verdict
+still uses the full sample. A two-cell gap separates shortcuts from status.
 
 `LIVE` has a bounded background-cost contract. The server derives the count
 once from the session snapshot it already owns and sends a small scalar message

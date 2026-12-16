@@ -62,9 +62,8 @@ const STATUS_SEAM_CELLS: usize = 2;
 /// Columns the resting-mode hint ("Ctrl g LOCK") keeps for itself before
 /// the status segment may claim the rest of the bar.
 const RESTING_HINT_RESERVE: usize = 16;
-/// Unlocked modes hand the width to the shortcut cheat-sheet; the
-/// generation segment may claim at most 1/N of the row.
-const GENERATION_MAX_BAR_FRACTION: usize = 2;
+/// Leave half of an action-mode row available for its shortcuts.
+const ACTION_STATUS_FRACTION: usize = 2;
 
 // Floor for a renderable frame: anything below is a transient startup event,
 // not a legal surface. Kept far below the comfortable chrome minimum
@@ -693,7 +692,7 @@ impl State {
         // Remaining-space priority, not a hard width threshold — with vitals
         // first: if the vitals segment had to shed anything at this width,
         // the projection is already gone (the documented order projection →
-        // DISK → MEM → CPU, preserving generation and HEALTH).
+        // CPU → MEM → DISK, preserving generation and HEALTH).
         // Otherwise the projection takes the space the vitals and hints
         // leave behind and sheds through its own density ladder; the
         // caller's overlap guard keeps it off existing text.
@@ -718,8 +717,9 @@ impl State {
             .unwrap_or_default();
         for short in [false, true] {
             let chip = self.generation_status(short);
-            for kept in (0..=cockpit.len()).rev() {
-                let segment = self.compose_status_segment(&cockpit[..kept], &chip, true);
+            // Keep free disk space visible longest as the row narrows.
+            for dropped in 0..=cockpit.len() {
+                let segment = self.compose_status_segment(&cockpit[dropped..], &chip, true);
                 if segment.len <= max_len {
                     return segment;
                 }
@@ -822,24 +822,15 @@ impl State {
         segment
     }
 
-    /// LOCK owns the cockpit; manipulation modes retain generation identity.
     fn bottom_right_segment(&self, active_tab: Option<&TabInfo>, cols: usize) -> LinePart {
-        if self.mode_info.mode == InputMode::Locked {
-            let budget = cols
+        let budget = match self.mode_info.mode {
+            InputMode::Normal | InputMode::Locked => cols
                 .saturating_sub(RESTING_HINT_RESERVE)
                 .max(self.generation_status(true).len)
-                .min(cols.saturating_sub(STATUS_SEAM_CELLS + 1));
-            self.right_status_segment(active_tab, budget)
-        } else {
-            let budget = cols / GENERATION_MAX_BAR_FRACTION;
-            for short in [false, true] {
-                let chip = self.generation_status(short);
-                if chip.len <= budget {
-                    return chip;
-                }
-            }
-            LinePart::default()
-        }
+                .min(cols.saturating_sub(STATUS_SEAM_CELLS + 1)),
+            _ => cols / ACTION_STATUS_FRACTION,
+        };
+        self.right_status_segment(active_tab, budget)
     }
 
     fn apply_generation_payload(&mut self, payload: &str) -> bool {
@@ -927,13 +918,6 @@ impl State {
             PaletteColor::EightBit(color) => format!("\u{1b}[48;5;{}m\u{1b}[0K", color),
         };
         let active_tab = self.tabs.iter().find(|t| t.active);
-        // The bar keeps one contract: LOCK is the presentation mode —
-        // the whole bar belongs to the status diodes (LIVE, cockpit,
-        // HEALTH) regardless of which base mode the config declares.
-        // Every unlocked mode hands the width to the shortcut
-        // cheat-sheet while generation identity stays visible. (Operator regression
-        // 2026-08-05: gating on a derived "resting mode" hid the
-        // cockpit in LOCK whenever the base mode was Normal.)
         let right = self.bottom_right_segment(active_tab, cols);
         let seam = if right.len > 0 { STATUS_SEAM_CELLS } else { 0 };
         let center = self.center_projection_for_width(cols);
@@ -1587,9 +1571,7 @@ pub mod tests {
             let classic = visible_cells(&state.classic_first_line(120, "").part);
             assert!(classic.contains("4.3.1+gf8debfd6"), "{mode:?}: {classic}");
             assert!(!classic.contains("VERTICAL"));
-            if mode == InputMode::Locked {
-                assert!(text.contains("HEALTH ? 4.3.1+gf8debfd6"), "{text}");
-            }
+            assert!(text.contains("HEALTH ? 4.3.1+gf8debfd6"), "{text}");
         }
     }
 
@@ -1644,6 +1626,35 @@ pub mod tests {
     }
 
     #[test]
+    fn status_across_modes_keeps_resources_visible_and_disk_last_to_drop() {
+        let mut state = State {
+            resource_sample: parse_resource_sample(b"768 33030144 50331648 23068672"),
+            ..state_with_live_run_count(3)
+        };
+        for mode in [
+            InputMode::Normal,
+            InputMode::Locked,
+            InputMode::Tab,
+            InputMode::Pane,
+        ] {
+            state.mode_info.mode = mode;
+            for row in [
+                state.compose_single_row(200),
+                state.classic_first_line(200, "").part,
+            ] {
+                let text = visible_cells(&row);
+                for field in ["LIVE", "CPU", "MEM", "DISK", "HEALTH"] {
+                    assert!(text.contains(field), "{mode:?} missing {field}: {text}");
+                }
+                assert!(text.width() <= 200);
+            }
+        }
+        let narrow = visible_cells(&state.right_status_segment(None, 45).part);
+        assert!(narrow.contains("DISK"), "{narrow}");
+        assert!(!narrow.contains("CPU"), "{narrow}");
+    }
+
+    #[test]
     fn status_ladder_sheds_cockpit_fields_before_the_pulse() {
         // 768% is the live operator screenshot class — Warn, not "ok".
         // MEM 31.5/48G ≈ 33M/50M KiB; DISK 22G free.
@@ -1658,9 +1669,9 @@ pub mod tests {
         let full = state.right_status_segment(None, 200);
         assert!(full.part.contains("HEALTH !"));
         assert!(!full.part.contains("HEALTH ok"));
-        // Narrow: DISK is shed first...
-        let no_disk = state.right_status_segment(None, 55);
-        assert!(no_disk.part.contains("HEALTH !") || no_disk.part.contains("CPU"));
+        let narrow = state.right_status_segment(None, 55);
+        assert!(narrow.part.contains("DISK"));
+        assert!(narrow.part.contains("HEALTH !"));
         // ...down to the generation identity...
         let bare = state.right_status_segment(None, 8);
         assert!(bare.part.contains("GEN ?"));
@@ -2364,7 +2375,7 @@ pub mod tests {
 
         // Remaining-space priority (no hard threshold): the projection never
         // outlives DISK — when DISK has shed, the projection is already gone
-        // (projection yields before DISK, MEM and CPU). And a visible projection never
+        // (projection yields before CPU, MEM and DISK). And a visible projection never
         // overlaps the vitals budget.
         let projection_gone_at = (40..=120)
             .filter(|&cols| state.center_projection_for_width(cols).len == 0)
@@ -2396,8 +2407,9 @@ pub mod tests {
         }
 
         let right_55 = state.right_status_segment(None, 55);
-        assert!(!right_55.part.contains("DISK"), "DISK is shed at 55 cols");
-        assert!(right_55.part.contains("CPU") || right_55.part.contains("HEALTH"));
+        assert!(right_55.part.contains("DISK"), "DISK survives at 55 cols");
+        assert!(!right_55.part.contains("CPU"));
+        assert!(right_55.part.contains("HEALTH"));
     }
 
     #[test]
