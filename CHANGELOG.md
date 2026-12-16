@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+## [4.7.0] - 2026-12-16
+
+- Configure a workspace from the terminal or a local browser on first launch.
+- Open Quick cmd at the upper right.
+
 ## [4.6.2] - 2026-12-09
 
 - Preserve partial CSI, SGR mouse, UTF-8, and bracketed-paste byte alignment across stdin reads and WebSocket frames (`KittyKeyboardParser::feed_ordered` + `InputParser::parse_with_consumed` per-event `current_buffer.drain(..take)`), eliminating dropped/garbled characters and truncated pastes during simultaneous mouse tracking or TUI animation.
