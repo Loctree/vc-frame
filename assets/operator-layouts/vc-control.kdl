@@ -1,5 +1,5 @@
 layout {
-    cwd "/Users/polyversai"
+    cwd "$HOME"
     tab name="Guide" hide_floating_panes=true {
         pane size=1 borderless=true {
             plugin location="vc-frame:compact-bar" {

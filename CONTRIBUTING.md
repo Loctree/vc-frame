@@ -217,6 +217,16 @@ https://help.github.com/articles/creating-and-highlighting-code-blocks/
 
 ## Submitting Pull Requests
 
+Before opening or updating a pull request, treat the change as public even in a
+private repository. Run `vc-deprivatize` and review the diff, each new commit
+and its message, the PR title, description and attachments. If the tool is
+unavailable, perform the same review manually.
+
+Use synthetic examples. Describe observable behavior and technical reasons.
+Keep conversations, personal details, internal decisions and review logs out
+of Git and the PR. Resolve any exposure before pushing. A later commit leaves
+earlier versions visible.
+
 Instructions are similar to those for bug reports. Please provide the following
 information:
 

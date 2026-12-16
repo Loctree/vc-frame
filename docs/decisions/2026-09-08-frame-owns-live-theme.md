@@ -2,10 +2,6 @@
 
 Date: 2026-09-08
 
-Founder instruction (Maciej, 2026-09-08): "uzależnić jednak zmianę theme nie
-od vc-terminal themes tylko osadzić w vc-frame" — the theme switch must not
-depend on VC Terminal's theme files; it lives in vc-frame.
-
 Decision: the server (`Screen`) is the one theme owner. The compact-bar ☾/☼
 chip runs `Action::ToggleTheme` through the plugin `run_action` API instead of
 executing the external `vc-theme` command, and reads its state from
