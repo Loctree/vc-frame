@@ -3065,11 +3065,11 @@ fn env_var_expansion() {
             pane cwd="$TEST_RELATIVE"  // -> /abs/path/relative
             pane command="ls" cwd="$TEST_ABSOLUTE"  // -> /somewhere
             pane edit="file.rs" cwd="$TEST_ABSOLUTE"  // -> /somewhere/file.rs
-            pane edit="file.rs" cwd="~/backup"  // -> /home/aram/backup/file.rs
+            pane edit="file.rs" cwd="~/backup"  // -> /workspace/tester/backup/file.rs
 
             // other paths
-            pane command="~/backup/executable"  // -> /home/aram/backup/executable
-            pane edit="~/backup/foo.txt"  // -> /home/aram/backup/foo.txt
+            pane command="~/backup/executable"  // -> /workspace/tester/backup/executable
+            pane edit="~/backup/foo.txt"  // -> /workspace/tester/backup/foo.txt
         }
     "#;
     let env_vars = [
@@ -3077,7 +3077,7 @@ fn env_var_expansion() {
         ("TEST_LOCAL_CWD", "/another/abs"),
         ("TEST_RELATIVE", "relative"),
         ("TEST_ABSOLUTE", "/somewhere"),
-        ("HOME", "/home/aram"),
+        ("HOME", "/workspace/tester"),
     ];
     let mut old_vars = Vec::new();
     // set environment variables for test, keeping track of existing values.

@@ -1636,7 +1636,7 @@ mod tests {
     #[test]
     fn live_command_follows_events_while_launch_snapshot_stays_put() {
         let launch = "junie";
-        let cwd_path = "/Users/tester/.vibecrafted/worktrees/vetcoders/vc-frame/2026_1013/run";
+        let cwd_path = "/workspace/worktrees/example/vc-frame/2025_0101/run";
         let mut cwd = HashMap::new();
         cwd.insert(4, cwd_path.to_owned());
         let pane = |command: &str| {
