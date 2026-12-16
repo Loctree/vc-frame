@@ -468,7 +468,7 @@ pub(crate) fn background_jobs_main(
                                 &session_infos_on_machine,
                                 &ZELLIJ_SESSION_INFO_CACHE_DIR,
                             );
-                            // Vibecrafted Server is the one semantic owner of
+                            // The configured control-plane service is the semantic owner of
                             // run lifecycle. VC Frame reads its configured
                             // public URL and consumes only `active_runs`; local
                             // files, PIDs, sessions, and tabs never substitute

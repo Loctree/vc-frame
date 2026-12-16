@@ -422,8 +422,8 @@ mod tests {
         assert!(kitty.feed_ordered(b"\x1b[1;9").is_empty());
         assert_eq!(input_parser.buffered_len(), 0);
 
-        // Chunk 2: rest of Cmd+Left (`D`) + bracketed paste `/Users/polyversai` + typing `x`
-        let chunk2 = b"D\x1b[200~/Users/polyversai\x1b[201~x";
+        // Chunk 2: rest of Cmd+Left (`D`) + bracketed paste `/Users/tester` + typing `x`
+        let chunk2 = b"D\x1b[200~/Users/tester\x1b[201~x";
         for item in kitty.feed_ordered(chunk2) {
             match item {
                 KittyParseItem::Key(k, seq) => {
@@ -458,7 +458,7 @@ mod tests {
             InputInstruction::KeyWithModifierEvent(_, _, true)
         ));
         assert!(
-            matches!(items[1], InputInstruction::KeyEvent(InputEvent::Paste(ref s), _) if s == "/Users/polyversai")
+            matches!(items[1], InputInstruction::KeyEvent(InputEvent::Paste(ref s), _) if s == "/Users/tester")
         );
         assert!(
             matches!(&items[2], InputInstruction::KeyEvent(InputEvent::Key(_), raw) if raw == b"x")

@@ -285,7 +285,7 @@ def parse_agent_command(
                 workspace = tok.split("=", 1)[1]
 
     if provider is None and pane_title:
-        # Match Vibecrafted tab/pane title convention: e.g. `6 · Staś · agy · vc-frame`
+        # Match Vibecrafted tab/pane title convention: e.g. `6 · Agent A · agy · vc-frame`
         segments = [seg.strip() for seg in pane_title.split("·")]
         for seg in segments:
             cand = normalize_provider(seg)

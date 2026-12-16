@@ -4903,21 +4903,21 @@ mod osc7_parser_tests {
             explicitly_disable_kitty_keyboard_protocol: false,
         });
         let mut parser = vte::Parser::new();
-        for &b in b"\x1b]7;file://dragon/Volumes/vc-workspace\x1b\\" {
+        for &b in b"\x1b]7;file://host-a/workspace/project-a\x1b\\" {
             parser.advance(&mut grid, b);
         }
         assert_eq!(
             grid.osc7_payload(),
-            Some("file://dragon/Volumes/vc-workspace")
+            Some("file://host-a/workspace/project-a")
         );
 
         // C1 control U+009B (CSI) encoded in UTF-8 (\xc2\x9b) must be rejected
-        for &b in b"\x1b]7;file://dragon/evil\xc2\x9b2J\x1b\\" {
+        for &b in b"\x1b]7;file://host-a/evil\xc2\x9b2J\x1b\\" {
             parser.advance(&mut grid, b);
         }
         assert_eq!(
             grid.osc7_payload(),
-            Some("file://dragon/Volumes/vc-workspace")
+            Some("file://host-a/workspace/project-a")
         );
     }
 
