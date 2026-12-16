@@ -1,6 +1,6 @@
 use super::copy::{self, ContinueKind};
 use super::{WizardEnd, persist_finished};
-use dialoguer::{Confirm, Select, theme::SimpleTheme};
+use dialoguer::{Confirm, Input, Select, theme::SimpleTheme};
 use std::io::{self, IsTerminal, Write};
 use zellij_utils::cli::CliArgs;
 use zellij_utils::input::user_prefs::{UserPrefs, resolve_prefs_path_for_write};
@@ -19,7 +19,7 @@ pub fn run(opts: &CliArgs, kind: ContinueKind) -> WizardEnd {
             return WizardEnd::Failed(1);
         },
     };
-    let mut prefs = match UserPrefs::load_for_wizard(&path) {
+    let mut prefs = match UserPrefs::load_for_wizard_with_kdl(&path, opts) {
         Ok(prefs) => prefs,
         Err(error) => {
             eprintln!("{error}");
@@ -64,7 +64,9 @@ pub fn run(opts: &CliArgs, kind: ContinueKind) -> WizardEnd {
 }
 
 fn configure_prefs(theme: &SimpleTheme, mut prefs: UserPrefs) -> Option<UserPrefs> {
-    let choices = UserPrefs::theme_items(prefs.display_theme());
+    const CUSTOM_THEME: &str = "Enter a custom theme name…";
+    let mut choices = UserPrefs::theme_items(prefs.display_theme());
+    choices.push(CUSTOM_THEME.to_owned());
     let initial = choices
         .iter()
         .position(|item| item == prefs.display_theme())
@@ -75,7 +77,20 @@ fn configure_prefs(theme: &SimpleTheme, mut prefs: UserPrefs) -> Option<UserPref
         .default(initial)
         .interact()
         .ok()?;
-    prefs.theme = Some(choices[selected].clone());
+    prefs.theme = Some(if choices[selected] == CUSTOM_THEME {
+        let custom: String = Input::with_theme(theme)
+            .with_prompt("Custom theme name")
+            .default(prefs.display_theme().to_owned())
+            .interact_text()
+            .ok()?;
+        let custom = custom.trim();
+        if custom.is_empty() {
+            return None;
+        }
+        custom.to_owned()
+    } else {
+        choices[selected].clone()
+    });
 
     prefs.mouse_mode = Some(confirm_flag(
         theme,
