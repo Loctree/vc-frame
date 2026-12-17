@@ -15251,6 +15251,53 @@ pub fn ordinary_new_pane_completes_when_screen_installs_it() {
 }
 
 #[test]
+pub fn blocking_new_pane_via_client_id_retains_completion_channel_until_pane_exits() {
+    let mut mock_screen = MockScreen::new(Size { cols: 80, rows: 20 });
+    let client_id = mock_screen.main_client_id;
+    let screen_thread = mock_screen.run(None, vec![]);
+    let (completion_tx, mut completion_rx) = oneshot::channel();
+    let mut completion = NotificationEnd::new(completion_tx);
+    completion.set_affected_pane_id(PaneId::Terminal(2));
+
+    let _ = mock_screen.to_screen.send(ScreenInstruction::NewPane(
+        PaneId::Terminal(2),
+        Some("blocking pane".to_string()),
+        None,
+        None,
+        NewPanePlacement::default(),
+        false,
+        ClientTabIndexOrPaneId::ClientId(client_id),
+        Some(completion),
+        true,
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    // A blocking pane must keep its completion channel alive after placement
+    // instead of cloning a dead channel-less NotificationEnd and unblocking early.
+    assert!(
+        matches!(
+            completion_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ),
+        "blocking NewPane must not resolve before the pane exits"
+    );
+
+    let _ = mock_screen.to_screen.send(ScreenInstruction::ClosePane(
+        PaneId::Terminal(2),
+        None,
+        None,
+        Some(42),
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    mock_screen.teardown(vec![screen_thread]);
+
+    let receipt = completion_rx
+        .blocking_recv()
+        .expect("closing the blocking pane must resolve its completion");
+    assert_eq!(receipt.exit_status, Some(42));
+}
+
+#[test]
 pub fn new_pane_for_a_target_that_does_not_exist_is_refused_not_completed() {
     // No tab owns pane 9999, so nothing is placed. Screen has to say so
     // instead of letting the completion drop into a silent success.

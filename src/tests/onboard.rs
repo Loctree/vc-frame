@@ -408,3 +408,72 @@ fn first_run_predicate_skips_non_bare_launches() {
         ["vc-frame", "--config-dir", "/tmp/x"]
     ));
 }
+
+#[test]
+fn http_client_disconnect_on_400_and_404_does_not_abort_server() {
+    use std::net::Shutdown;
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = CliArgs {
+        config_dir: Some(dir.path().to_path_buf()),
+        ..CliArgs::default()
+    };
+    let (listener, url) = http::bind_loopback().expect("bind loopback");
+    let seed = UserPrefs::default();
+    let server_opts = opts.clone();
+    let server = thread::spawn(move || http::serve_until_done(&listener, &server_opts, &seed));
+    let addr = url.trim_start_matches("http://").trim_end_matches('/');
+
+    // 1. Speculative connection dropped immediately -> read_request UnexpectedEof -> 400 write fails.
+    for _ in 0..3 {
+        let stream = TcpStream::connect(addr).expect("connect speculative socket");
+        let _ = stream.shutdown(Shutdown::Both);
+        drop(stream);
+    }
+
+    // 2. 404 request whose peer closes before reading the response.
+    {
+        let mut stream = TcpStream::connect(addr).expect("connect 404 socket");
+        stream
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+        drop(stream);
+    }
+
+    // 3. 400 invalid form request whose peer closes before reading the response.
+    {
+        let body = "action=finish&theme=%G0";
+        let mut stream = TcpStream::connect(addr).expect("connect 400 socket");
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+        drop(stream);
+    }
+
+    // Give worker threads a moment to hit write_http on closed sockets before completing.
+    thread::sleep(Duration::from_millis(50));
+
+    // Server must still be alive and accept a clean Finish.
+    let (status, body) = http_call(
+        &url,
+        "POST",
+        "/",
+        "action=finish&theme=tokyo-night&mouse_mode=true&pane_frames=true&copy_on_select=true&simplified_ui=false",
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(server.join().unwrap(), onboard::WizardEnd::Finished);
+    assert_eq!(
+        load(&dir.path().join(USER_PREFS_FILE_NAME))
+            .unwrap()
+            .theme
+            .as_deref(),
+        Some("tokyo-night")
+    );
+}

@@ -18,7 +18,7 @@ use zellij_tile::prelude::*;
 use zellij_tile_utils::{palette_match, style};
 
 use first_line::{PROJECTION_DENSITY_LADDER, ProjectionDensity, first_line};
-use one_line_ui::{center_zone_placement, one_line_ui};
+use one_line_ui::{center_zone_placement, full_mode_indicator_width, one_line_ui};
 use second_line::{
     floating_panes_are_visible, fullscreen_panes_to_hide, keybinds,
     locked_floating_panes_are_visible, locked_fullscreen_panes_to_hide, system_clipboard_error,
@@ -822,12 +822,34 @@ impl State {
         segment
     }
 
+    fn normal_hint_reserve(&self) -> usize {
+        let separator = if !self.mode_info.capabilities.arrow_fonts {
+            ARROW_SEPARATOR
+        } else {
+            ""
+        };
+        full_mode_indicator_width(&self.mode_info, separator, self.base_mode_is_locked)
+            .max(RESTING_HINT_RESERVE)
+    }
+
     fn bottom_right_segment(&self, active_tab: Option<&TabInfo>, cols: usize) -> LinePart {
+        let min_chip = self.generation_status(true).len;
         let budget = match self.mode_info.mode {
-            InputMode::Normal | InputMode::Locked => cols
+            InputMode::Locked => cols
                 .saturating_sub(RESTING_HINT_RESERVE)
-                .max(self.generation_status(true).len)
+                .max(min_chip)
                 .min(cols.saturating_sub(STATUS_SEAM_CELLS + 1)),
+            InputMode::Normal => {
+                let reserve = self.normal_hint_reserve();
+                let remaining = cols.saturating_sub(reserve + STATUS_SEAM_CELLS);
+                if remaining >= min_chip {
+                    remaining
+                } else {
+                    cols.saturating_sub(RESTING_HINT_RESERVE)
+                        .max(min_chip)
+                        .min(cols.saturating_sub(STATUS_SEAM_CELLS + 1))
+                }
+            },
             _ => cols / ACTION_STATUS_FRACTION,
         };
         self.right_status_segment(active_tab, budget)
@@ -2702,5 +2724,148 @@ pub mod tests {
             state.guest_projection.as_ref().unwrap().display_text(),
             "workspace-a · alpha · Task A"
         );
+    }
+
+    /// Decode DCS `Pztext;...` and `Pzribbon;...` payloads plus plain cells so
+    /// tests can inspect the text rendered inside serialized UI ribbons.
+    fn decode_serialized_cells(rendered: &str) -> String {
+        let mut out = visible_cells(rendered);
+        let dcs = regex::Regex::new(
+            "\u{1b}Pz(?:text|ribbon);(?:[zx]*)(?:[0-9,]*\\$)*(?:[^;\u{1b}]*;)?([0-9,]+)\u{1b}\\\\",
+        )
+        .unwrap();
+        let mut expanded = String::with_capacity(out.len());
+        let mut last = 0;
+        for cap in dcs.captures_iter(&out) {
+            let full = cap.get(0).unwrap();
+            expanded.push_str(&out[last..full.start()]);
+            let bytes: Vec<u8> = cap[1]
+                .split(',')
+                .filter_map(|num| num.parse::<u8>().ok())
+                .collect();
+            expanded.push_str(&String::from_utf8_lossy(&bytes));
+            expanded.push(' ');
+            last = full.end();
+        }
+        expanded.push_str(&out[last..]);
+        out = expanded;
+        out
+    }
+
+    #[test]
+    fn normal_mode_at_120_cols_keeps_mode_labels_and_sheds_vitals_gracefully() {
+        let ctrl_char = |ch| KeyWithModifier::new(BareKey::Char(ch)).with_ctrl_modifier();
+        let switch = |mode| vec![Action::SwitchToMode { input_mode: mode }];
+        let keybinds = vec![
+            (
+                InputMode::Locked,
+                vec![(ctrl_char('g'), switch(InputMode::Normal))],
+            ),
+            (
+                InputMode::Normal,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('p'), switch(InputMode::Pane)),
+                    (ctrl_char('t'), switch(InputMode::Tab)),
+                    (ctrl_char('n'), switch(InputMode::Resize)),
+                    (ctrl_char('h'), switch(InputMode::Move)),
+                    (ctrl_char('s'), switch(InputMode::Scroll)),
+                    (ctrl_char('o'), switch(InputMode::Session)),
+                    (ctrl_char('q'), vec![Action::Quit]),
+                ],
+            ),
+            (
+                InputMode::Pane,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('p'), switch(InputMode::Normal)),
+                ],
+            ),
+            (
+                InputMode::Tab,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('t'), switch(InputMode::Normal)),
+                ],
+            ),
+            (
+                InputMode::Resize,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('n'), switch(InputMode::Normal)),
+                ],
+            ),
+            (
+                InputMode::Move,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('h'), switch(InputMode::Normal)),
+                ],
+            ),
+            (
+                InputMode::Scroll,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('s'), switch(InputMode::Normal)),
+                ],
+            ),
+            (
+                InputMode::Session,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('o'), switch(InputMode::Normal)),
+                ],
+            ),
+        ];
+        let mut state = State {
+            resource_sample: parse_resource_sample(b"768 33030144 50331648 23068672"),
+            mode_info: ModeInfo {
+                mode: InputMode::Normal,
+                base_mode: Some(InputMode::Normal),
+                keybinds,
+                capabilities: PluginCapabilities { arrow_fonts: true },
+                ..ModeInfo::default()
+            },
+            ..state_with_live_run_count(3)
+        };
+        assert!(state.apply_generation_payload(
+            r#"{"schema":"vc.generation.v1","running":"4.7.0+gf8debfd6","active":"4.7.0+gf8debfd6","split":false}"#
+        ));
+
+        let row_120 = decode_serialized_cells(&state.compose_single_row(120));
+        for label in [
+            "LOCK",
+            "PANE",
+            "TAB",
+            "RESIZE",
+            "MOVE",
+            "SEARCH",
+            "SESSION",
+            "QUIT",
+            "HEALTH",
+            "gf8debfd6",
+        ] {
+            assert!(
+                row_120.contains(label),
+                "120-col Normal row must retain {label:?}: {row_120}"
+            );
+        }
+
+        let row_200 = decode_serialized_cells(&state.compose_single_row(200));
+        for label in [
+            "LOCK",
+            "SESSION",
+            "LIVE",
+            "CPU",
+            "MEM",
+            "DISK",
+            "HEALTH",
+            "4.7.0+gf8debfd6",
+        ] {
+            assert!(
+                row_200.contains(label),
+                "200-col Normal row must retain {label:?}: {row_200}"
+            );
+        }
     }
 }

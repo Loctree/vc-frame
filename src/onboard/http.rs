@@ -63,15 +63,13 @@ pub fn serve_until_done(listener: &TcpListener, opts: &CliArgs, seed: &UserPrefs
         }
         match listener.accept() {
             Ok((mut stream, peer)) if !peer.ip().is_loopback() => {
-                if let Err(error) = write_http(
+                let _ = write_nonterminal_response(
                     &mut stream,
                     403,
                     "text/plain; charset=utf-8",
                     "loopback only",
-                ) {
-                    eprintln!("could not reject non-loopback onboard request: {error}");
-                    return WizardEnd::Failed(1);
-                }
+                    "could not reject non-loopback onboard request",
+                );
             },
             Ok((stream, _peer)) => {
                 if let Err(error) = stream.set_nonblocking(false) {
@@ -118,16 +116,13 @@ fn handle_client(
     let request = match read_request(&mut stream) {
         Ok(request) => request,
         Err(error) => {
-            if let Err(response_error) = write_http(
+            return write_nonterminal_response(
                 &mut stream,
                 400,
                 "text/plain; charset=utf-8",
                 &error.to_string(),
-            ) {
-                eprintln!("could not report invalid onboard request: {response_error}");
-                return HandleResult::Done(WizardEnd::Failed(1));
-            }
-            return HandleResult::Continue;
+                "could not report invalid onboard request",
+            );
         },
     };
     match (request.method.as_str(), request.path.as_str()) {
@@ -136,28 +131,25 @@ fn handle_client(
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|_| "config.toml".to_owned());
             let html = form_html(prefs, &path);
-            match write_http(&mut stream, 200, "text/html; charset=utf-8", &html) {
-                Ok(()) => HandleResult::Continue,
-                Err(error) => {
-                    eprintln!("could not write onboard form: {error}");
-                    HandleResult::Done(WizardEnd::Failed(1))
-                },
-            }
+            write_nonterminal_response(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                &html,
+                "could not write onboard form",
+            )
         },
         ("POST", "/") | ("POST", "/finish") | ("POST", "/cancel") => {
             let form = match parse_form(&request.body) {
                 Ok(form) => form,
                 Err(error) => {
-                    if let Err(response_error) = write_http(
+                    return write_nonterminal_response(
                         &mut stream,
                         400,
                         "text/plain; charset=utf-8",
                         &error.to_string(),
-                    ) {
-                        eprintln!("could not report invalid onboard form: {response_error}");
-                        return HandleResult::Done(WizardEnd::Failed(1));
-                    }
-                    return HandleResult::Continue;
+                        "could not report invalid onboard form",
+                    );
                 },
             };
             if request.path == "/cancel" || form.get("action").map(String::as_str) == Some("cancel")
@@ -175,16 +167,13 @@ fn handle_client(
                 return HandleResult::Done(WizardEnd::Cancelled);
             }
             if let Err(error) = apply_form(prefs, &form) {
-                if let Err(response_error) = write_http(
+                return write_nonterminal_response(
                     &mut stream,
                     400,
                     "text/plain; charset=utf-8",
                     &error.to_string(),
-                ) {
-                    eprintln!("could not report invalid onboard preferences: {response_error}");
-                    return HandleResult::Done(WizardEnd::Failed(1));
-                }
-                return HandleResult::Continue;
+                    "could not report invalid onboard preferences",
+                );
             }
             if !claim_terminal(terminal_claimed) {
                 return already_completed(&mut stream);
@@ -212,13 +201,13 @@ fn handle_client(
                 },
             }
         },
-        _ => match write_http(&mut stream, 404, "text/plain; charset=utf-8", "not found") {
-            Ok(()) => HandleResult::Continue,
-            Err(error) => {
-                eprintln!("could not report unknown onboard route: {error}");
-                HandleResult::Done(WizardEnd::Failed(1))
-            },
-        },
+        _ => write_nonterminal_response(
+            &mut stream,
+            404,
+            "text/plain; charset=utf-8",
+            "not found",
+            "could not report unknown onboard route",
+        ),
     }
 }
 
@@ -307,18 +296,39 @@ fn claim_terminal(terminal_claimed: &AtomicBool) -> bool {
 }
 
 fn already_completed(stream: &mut TcpStream) -> HandleResult {
-    match write_http(
+    write_nonterminal_response(
         stream,
         409,
         "text/plain; charset=utf-8",
         "onboard form already completed",
-    ) {
-        Ok(()) => HandleResult::Continue,
-        Err(error) => {
-            eprintln!("could not report completed onboard form: {error}");
-            HandleResult::Done(WizardEnd::Failed(1))
-        },
+        "could not report completed onboard form",
+    )
+}
+
+fn write_nonterminal_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    context: &str,
+) -> HandleResult {
+    if let Err(error) = write_http(stream, status, content_type, body)
+        && !is_client_disconnect(&error)
+    {
+        eprintln!("{context}: {error}");
     }
+    HandleResult::Continue
+}
+
+fn is_client_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+    )
 }
 
 fn write_http(

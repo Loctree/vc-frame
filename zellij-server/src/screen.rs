@@ -11925,7 +11925,7 @@ pub(crate) fn screen_thread_main(params: ScreenThreadParams) -> Result<()> {
                 // pane, failure on a target that does not exist. Taking it out
                 // of the option keeps that ownership visible instead of
                 // leaning on a conditional-move drop flag.
-                let blocking_notification = if set_blocking {
+                let mut blocking_notification = if set_blocking {
                     completion_tx.take()
                 } else {
                     None
@@ -11943,7 +11943,7 @@ pub(crate) fn screen_thread_main(params: ScreenThreadParams) -> Result<()> {
                                 should_focus_pane: true,
                                 new_pane_placement,
                                 client_id,
-                                blocking_notification: blocking_notification.clone(),
+                                blocking_notification: blocking_notification.take(),
                            })
                         }, ?);
                         if let Some(hold_for_command) = hold_for_command {
