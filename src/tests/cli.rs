@@ -8,15 +8,19 @@ use crate::{LayoutRoute, layout_route};
 
 /// Clap's parser is stack-hungry in debug builds, so every parse in this file
 /// runs on a thread with room for it.
-fn parse(argv: &[&str]) -> CliArgs {
+fn try_parse(argv: &[&str]) -> Result<CliArgs, clap::Error> {
     let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
     std::thread::Builder::new()
         .name("cli-parser".to_string())
         .stack_size(64 * 1024 * 1024)
-        .spawn(move || CliArgs::try_parse_from(argv).expect("the CLI must parse this invocation"))
+        .spawn(move || CliArgs::try_parse_from(argv))
         .expect("failed to spawn CLI parser")
         .join()
         .expect("CLI parser panicked")
+}
+
+fn parse(argv: &[&str]) -> CliArgs {
+    try_parse(argv).expect("the CLI must parse this invocation")
 }
 
 /// Two layouts that cannot be confused with each other or with the built-in
@@ -386,7 +390,7 @@ fn actions_accept_an_explicit_client_before_or_after_the_subcommand() {
         None
     );
     assert!(
-        CliArgs::try_parse_from([
+        try_parse(&[
             "vc-frame",
             "--client-id",
             "not-an-id",

@@ -496,6 +496,15 @@ fn base_mode_normal_mode_indicators(help: &ModeInfo) -> HashMap<InputMode, Vec<K
     ])
 }
 
+pub(crate) fn full_mode_indicator_width(
+    help: &ModeInfo,
+    separator: &str,
+    base_mode_is_locked: bool,
+) -> usize {
+    render_mode_key_indicators(help, usize::MAX, separator, base_mode_is_locked)
+        .map_or(0, |part| part.len)
+}
+
 fn render_mode_key_indicators(
     help: &ModeInfo,
     max_len: usize,

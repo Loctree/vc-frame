@@ -315,7 +315,7 @@ mod tests {
             PathBuf::from("${VIBECRAFTED_HOME:-$HOME/.vibecrafted}/artifacts"),
             false,
             |name| match name {
-                "VIBECRAFTED_HOME" => Some("C:\\Users\\operator\\.vibecrafted".to_owned()),
+                "VIBECRAFTED_HOME" => Some("C:\\Users\\tester\\.vibecrafted".to_owned()),
                 "HOME" => None,
                 _ => None,
             },

@@ -9,6 +9,8 @@ pub mod options;
 pub mod permission;
 pub mod plugins;
 pub mod theme;
+#[cfg(not(target_family = "wasm"))]
+pub mod user_prefs;
 pub mod web_client;
 
 #[cfg(not(target_family = "wasm"))]

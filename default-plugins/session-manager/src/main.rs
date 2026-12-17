@@ -1460,7 +1460,7 @@ enum SessionRailRowKind {
         tab_position: usize,
     },
     /// Rail `+` under the lowest session: open a project that is not among
-    /// the live sessions (decyzja Macieja 2026-10-05).
+    /// the live sessions.
     OpenProject,
 }
 
@@ -1674,9 +1674,7 @@ fn format_process_tab_rail_entry_with_label(
     name: &str,
     command_label: Option<(&str, Option<char>)>,
 ) -> String {
-    // Decyzja Macieja 2026-10-05: an inactive tab row carries ○, the same
-    // chip pair the topbar speaks — never a bare `·` (that glyph stays the
-    // diagnostics separator).
+    // Use the same inactive marker as the top bar.
     let focus = if tab.is_active { "◉" } else { "○" };
     let announced_activity =
         tab.native_tab_activity(command_label.map(|(_, frame)| frame.is_some()));
@@ -1909,11 +1907,7 @@ fn session_rail_rows_with_truth(
         }
     }
     rows.extend(session_rail_session_rows(sessions, mode));
-    // Decyzja Macieja 2026-10-05: an Open Project affordance on the rail.
-    // Placement was left to me: under the lowest session, where the add
-    // control reads as the list's next slot and the `^g LOCK` hint plane stays
-    // clean. Ordinary ASCII and a short action label also fit a six-cell rail.
-    // Click → in-frame filepicker → the folder becomes a new workspace.
+    // Keep Open Project below the last session and clear of the lock hint.
     rows.push(SessionRailRow {
         kind: SessionRailRowKind::OpenProject,
         text: "+ Open".to_owned(),
@@ -5085,24 +5079,24 @@ mod rail_tests {
     #[test]
     fn human_workspace_title_precedence_is_deterministic() {
         let explicit = agent_run(
-            r#"{"run_id":"impl-raw","workspace_title":"Cancer Trial Review","repo":"vc-frame","task_title":"FUX","root":"/tmp/ignored"}"#,
+            r#"{"run_id":"impl-raw","workspace_title":"Layout Review","repo":"vc-frame","task_title":"Demo","root":"/tmp/ignored"}"#,
         );
-        assert_eq!(explicit.primary_title(), "Cancer Trial Review");
+        assert_eq!(explicit.primary_title(), "Layout Review");
 
         let repo_and_task =
             agent_run(r#"{"run_id":"impl-raw","repo":"vc-frame","plan_title":"Unified layout"}"#);
         assert_eq!(repo_and_task.primary_title(), "vc-frame · Unified layout");
 
         let dispatched = agent_run(
-            r#"{"run_id":"impl-260827-132005-98719","root":"/Users/tester/.vibecrafted/worktrees/vetcoders/vc-frame/2026_0827/FUX"}"#,
+            r#"{"run_id":"impl-250101-120000-00000","root":"/workspace/worktrees/example/vc-frame/2025_0101/Demo"}"#,
         );
-        assert_eq!(dispatched.primary_title(), "vc frame · FUX");
+        assert_eq!(dispatched.primary_title(), "vc frame · Demo");
         assert_ne!(dispatched.primary_title(), dispatched.run_id);
 
         let raw_explicit = agent_run(
-            r#"{"run_id":"impl-raw","workspace_title":"impl-260827-132005-98719","repo":"vc-frame","task_title":"FUX"}"#,
+            r#"{"run_id":"impl-raw","workspace_title":"impl-250101-120000-00000","repo":"vc-frame","task_title":"Demo"}"#,
         );
-        assert_eq!(raw_explicit.primary_title(), "vc-frame · FUX");
+        assert_eq!(raw_explicit.primary_title(), "vc-frame · Demo");
     }
 
     #[test]
@@ -5112,11 +5106,11 @@ mod rail_tests {
         assert!(agent_workspace_lines(Some(&[]), true)[1].starts_with("DEGRADED"));
 
         let run = agent_run(
-            r#"{"run_id":"impl-260827-132005-98719","repo":"vc-frame","task_title":"FUX","agent":"codex","skill":"implement","execution_state":"running"}"#,
+            r#"{"run_id":"impl-250101-120000-00000","repo":"vc-frame","task_title":"Demo","agent":"codex","skill":"implement","execution_state":"running"}"#,
         );
         let lines = agent_workspace_lines(Some(std::slice::from_ref(&run)), false);
         assert_eq!(lines[3], "Current");
-        assert_eq!(lines[4], "● vc-frame · FUX");
+        assert_eq!(lines[4], "● vc-frame · Demo");
         assert_eq!(lines[5], "  codex · implement · running");
         assert!(lines[6].contains(&run.run_id));
         assert!(lines.iter().any(|line| line == "Stalled"));
@@ -5275,15 +5269,15 @@ mod rail_tests {
     #[test]
     fn run_title_keeps_the_session_name_in_the_rail() {
         let run = agent_run(
-            r#"{"run_id":"impl-raw","operator_session":"fux-impl-raw","repo":"vc-frame","task_title":"FUX"}"#,
+            r#"{"run_id":"impl-raw","operator_session":"demo-impl-raw","repo":"vc-frame","task_title":"Demo"}"#,
         );
-        let mut sessions = vec![session("fux-impl-raw", true)];
+        let mut sessions = vec![session("demo-impl-raw", true)];
         project_canonical_session_titles(Some(std::slice::from_ref(&run)), &mut sessions);
-        assert_eq!(sessions[0].name, "fux-impl-raw");
-        assert_eq!(sessions[0].title, "vc-frame · FUX");
+        assert_eq!(sessions[0].name, "demo-impl-raw");
+        assert_eq!(sessions[0].title, "vc-frame · Demo");
         assert_eq!(
             format_session_rail_entry(&sessions[0], 1, RailWidthMode::Wide),
-            "01 ◉ fux-impl-raw"
+            "01 ◉ demo-impl-raw"
         );
     }
 
@@ -7499,7 +7493,7 @@ mod rail_tests {
     #[test]
     fn open_project_plan_names_the_workspace_after_the_folder() {
         let plan = open_project_plan(
-            std::path::PathBuf::from("/workspace/Loctree/aicx"),
+            std::path::PathBuf::from("/workspace/example/aicx"),
             Some("vc-host"),
             &["vc-host".to_owned(), "other".to_owned()],
         );
@@ -7509,9 +7503,7 @@ mod rail_tests {
         assert_eq!(name, "aicx");
         assert_eq!(
             cwd,
-            Some(std::path::PathBuf::from(
-                "/workspace/Loctree/aicx"
-            ))
+            Some(std::path::PathBuf::from("/workspace/example/aicx"))
         );
     }
 

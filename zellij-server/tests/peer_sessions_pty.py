@@ -344,7 +344,7 @@ def main():
         assert "SESSIONS" in "\n".join(line[:28] for line in client["screen"].display)
         rail = [(i, line[:28]) for i, line in enumerate(client["screen"].display)]
         for number, expected_role in enumerate(("operator", "a", "b")):
-            title = "Operator Frame" if expected_role == "operator" else names[expected_role]
+            title = names[expected_role]
             matching = [(i, line) for i, line in rail if re.search(r"\b" + f"{number:02}" + r"\b", line)
                         and title.lower() in line.lower()]
             assert len(matching) == 1, (number, title, rail)
@@ -400,7 +400,7 @@ def main():
                 assert all(not p["exited"] and not p["is_suppressed"] for p in chrome), chrome
         (out / "all-panes.json").write_text(json.dumps(inventories, indent=2))
         # Socket-owner roots give a fixture-only ancestry boundary. Never judge
-        # the Founder's unrelated Frame processes or use all-process kill.
+        # unrelated Frame processes or use all-process kill.
         owner_output = subprocess.check_output(["lsof", "-n", "-P", "-U", "-Fpn"], text=True)
         roots, current_pid = set(), None
         for line in owner_output.splitlines():
@@ -513,7 +513,7 @@ def main():
         receipt["direct_rgb_cells"] = rgb_found
         # Real rail session and cross-session tab clicks, with native membership.
         def rail_click(client, text, role):
-            title = "Operator Frame" if role == "operator" else names[role]
+            title = names[role]
             lines = client["screen"].display
             session_row = next(i for i, line in enumerate(lines) if title.lower() in line[:28].lower())
             if text == title:

@@ -51,6 +51,8 @@ openssl-sys = { version = "0.9.93", default-features = false, features = ["vendo
 isahc = { workspace = true }
 curl-sys = { version = "0.4", default-features = false, features = ["force-system-lib-on-osx", "ssl"], optional = true }
 humantime = { workspace = true }
+toml = { workspace = true }
+toml_edit = { version = "0.22.22", default-features = false, features = ["parse", "display"] }
 lev_distance = { workspace = true }
 names = { workspace = true }
 rusqlite = { version = "0.30", default-features = false, features = ["bundled"], optional = true }

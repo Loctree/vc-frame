@@ -992,9 +992,7 @@ impl State {
     /// (its count answers "how many panels here").
     fn drawer_inventory(&self, manifest: &PaneManifest, floating_visible: bool) -> Vec<PanelRow> {
         if self.panel_drawer.scope == DrawerScope::Global && !self.drawer_sessions.is_empty() {
-            // Global pokazuje panele wszystkich sesji (zgłoszenie Macieja
-            // 2026-10-05); the SessionUpdate snapshot is the only
-            // cross-session truth a plugin receives.
+            // Global uses the latest SessionUpdate for panes in other sessions.
             return inventory_across_sessions_with_cwds(
                 &self.drawer_sessions,
                 self.own_plugin_id,
@@ -1035,9 +1033,7 @@ impl State {
         }
     }
 
-    /// Store the cross-session snapshot and rebuild the drawer rows —
-    /// Project pokazuje cały workspace, Global wszystkie sesje (zgłoszenie
-    /// Macieja 2026-10-05).
+    /// Refresh the drawer from the cross-session snapshot.
     fn handle_session_update(&mut self, session_infos: Vec<SessionInfo>) -> bool {
         if !self.is_tooltip && !self.is_panel_drawer {
             let producer = session_infos
@@ -1497,8 +1493,8 @@ fn focused_terminal_scroll_target(
 /// Commands run in-pane; the operator inspects output without the float dying.
 fn quick_cmd_coordinates() -> Option<FloatingPaneCoordinates> {
     FloatingPaneCoordinates::new(
-        Some("18%".to_owned()),
-        Some("65%".to_owned()),
+        Some("36%".to_owned()),
+        Some("1".to_owned()),
         Some("64%".to_owned()),
         Some("28%".to_owned()),
         Some(false),
@@ -1689,8 +1685,8 @@ impl NewTabHost for ZellijNewTabHost {
     }
 }
 
-/// Quick cmd: non-ephemeral floating *terminal* at a fixed lower-center
-/// footprint (spec 1.2 §C). Interactive terminal — not a command-pane ticket —
+/// Quick cmd: non-ephemeral floating *terminal* at the upper right.
+/// Interactive terminal — not a command-pane ticket —
 /// so there is no "Process will run in separated pane" chrome and the pane
 /// survives after each command. Prefer the installed `vc-quick-cmd.sh` banner
 /// wrapper when present; otherwise open a plain login shell on `.`.
@@ -2693,8 +2689,7 @@ mod transient_dimension_guard_tests {
         assert_eq!(state.panel_drawer.rows.len(), 3);
         // The bar chip count is tab-scoped regardless (pinned behavior).
         assert_eq!(state.panel_count, 1);
-        // Project pokazuje cały workspace (zgłoszenie Macieja 2026-10-05):
-        // every tab of this session, not the current tab + guest rows. The
+        // Project includes every tab in this session. The
         // floating panel 3 is hidden here (floating layer off), so the
         // per-tab sort puts it after the visible visitor.
         assert!(state.apply_drawer_command(DrawerCommand::SetScope(DrawerScope::Project)));
@@ -3391,8 +3386,7 @@ mod transient_dimension_guard_tests {
         assert_eq!(state.tabs[0].name, "Workspace");
         assert_eq!(state.tabs[1].name, "Agents");
         let rendered = state.prepare_tab_data();
-        // Decyzja Macieja 2026-10-05: pane counts stay data-only — the chip
-        // renders the bare name even though the host published 2+1 panes.
+        // The chip renders the name without a pane count.
         assert!(rendered.tabs[0].part.contains("Workspace"));
         assert!(!rendered.tabs[0].part.contains("Workspace (3)"));
         assert!(rendered.tabs[0].part.contains("◉"));
@@ -3606,6 +3600,16 @@ mod transient_dimension_guard_tests {
         );
         assert_eq!(host.hidden, vec![17]);
         assert_eq!(host.open_count, 0, "never a second console");
+    }
+
+    #[test]
+    fn quick_cmd_opens_below_the_bar_at_the_right_edge() {
+        use zellij_utils::input::layout::PercentOrFixed::{Fixed, Percent};
+        let position = quick_cmd_coordinates().unwrap();
+        assert_eq!(position.x, Some(Percent(36)));
+        assert_eq!(position.y, Some(Fixed(1)));
+        assert_eq!(position.width, Some(Percent(64)));
+        assert_eq!(position.pinned, Some(false));
     }
 
     #[test]

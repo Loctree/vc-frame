@@ -104,7 +104,7 @@ impl PluginConfig {
     /// Attempts to first resolve the plugin path as an absolute path, then adds a ".wasm"
     /// extension to the path and resolves that, finally we use the plugin directory joined with
     /// the path with an appended ".wasm" extension. So if our path is "tab-bar" and the given
-    /// plugin dir is "/home/bob/.zellij/plugins" the lookup chain will be this:
+    /// plugin dir is "/workspace/.zellij/plugins" the lookup chain will be this:
     ///
     /// ```bash
     ///   /tab-bar

@@ -439,13 +439,11 @@ mod tests {
     fn repo_strips_org_and_prefers_the_slug_before_a_dispatch_day() {
         assert_eq!(repo_without_org("Vetcoders/vc-frame"), "vc-frame");
         assert_eq!(
-            repo_without_org(
-                "/Users/tester/.vibecrafted/worktrees/vetcoders/vc-frame/2026_1013/grok-work"
-            ),
+            repo_without_org("/workspace/worktrees/example/vc-frame/2025_0101/sample"),
             "vc-frame"
         );
         assert_eq!(
-            repo_without_org("/workspace/vc-frame"),
+            repo_without_org("/workspace/example/suite/vc-frame"),
             "vc-frame"
         );
         assert_eq!(repo_without_org(""), "unknown");

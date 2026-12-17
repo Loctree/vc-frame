@@ -15251,6 +15251,53 @@ pub fn ordinary_new_pane_completes_when_screen_installs_it() {
 }
 
 #[test]
+pub fn blocking_new_pane_via_client_id_retains_completion_channel_until_pane_exits() {
+    let mut mock_screen = MockScreen::new(Size { cols: 80, rows: 20 });
+    let client_id = mock_screen.main_client_id;
+    let screen_thread = mock_screen.run(None, vec![]);
+    let (completion_tx, mut completion_rx) = oneshot::channel();
+    let mut completion = NotificationEnd::new(completion_tx);
+    completion.set_affected_pane_id(PaneId::Terminal(2));
+
+    let _ = mock_screen.to_screen.send(ScreenInstruction::NewPane(
+        PaneId::Terminal(2),
+        Some("blocking pane".to_string()),
+        None,
+        None,
+        NewPanePlacement::default(),
+        false,
+        ClientTabIndexOrPaneId::ClientId(client_id),
+        Some(completion),
+        true,
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    // A blocking pane must keep its completion channel alive after placement
+    // instead of cloning a dead channel-less NotificationEnd and unblocking early.
+    assert!(
+        matches!(
+            completion_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ),
+        "blocking NewPane must not resolve before the pane exits"
+    );
+
+    let _ = mock_screen.to_screen.send(ScreenInstruction::ClosePane(
+        PaneId::Terminal(2),
+        None,
+        None,
+        Some(42),
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    mock_screen.teardown(vec![screen_thread]);
+
+    let receipt = completion_rx
+        .blocking_recv()
+        .expect("closing the blocking pane must resolve its completion");
+    assert_eq!(receipt.exit_status, Some(42));
+}
+
+#[test]
 pub fn new_pane_for_a_target_that_does_not_exist_is_refused_not_completed() {
     // No tab owns pane 9999, so nothing is placed. Screen has to say so
     // instead of letting the completion drop into a silent success.
@@ -15977,6 +16024,43 @@ fn empty_reply_falls_back_to_cached_pixel_dimensions() {
         .expect("ok");
     let writes = capture.drain_pty_writes();
     assert_eq!(std::str::from_utf8(&writes[0].0).unwrap(), "\u{1b}[6;19;9t");
+}
+
+#[test]
+fn empty_reply_for_16t_falls_back_to_derived_character_cell_size() {
+    let size = Size { cols: 80, rows: 20 };
+    let (mut screen, capture) = create_new_screen_with_forward_capture(size);
+    let pane = PaneId::Terminal(1);
+    // Simulate host terminal (like vc-terminal) answering CSI 14t only, not CSI 16t.
+    screen.update_pixel_dimensions(PixelDimensions {
+        character_cell_size: None,
+        text_area_size: Some(SizeInPixels {
+            height: 360,
+            width: 720,
+        }),
+    });
+
+    let token = screen.forward_host_query(pane, HostQuery::CharacterCellPixelSize);
+    let _ = capture.drain_forward_queries();
+    screen
+        .handle_forwarded_reply_from_host(token, Vec::new())
+        .expect("ok");
+    let writes = capture.drain_pty_writes();
+    assert_eq!(std::str::from_utf8(&writes[0].0).unwrap(), "\u{1b}[6;18;9t");
+}
+
+#[test]
+fn update_pixel_dimensions_guards_zero_screen_size() {
+    let size = Size { cols: 0, rows: 0 };
+    let (mut screen, _capture) = create_new_screen_with_forward_capture(size);
+    screen.update_pixel_dimensions(PixelDimensions {
+        character_cell_size: None,
+        text_area_size: Some(SizeInPixels {
+            height: 360,
+            width: 720,
+        }),
+    });
+    assert_eq!(*screen.character_cell_size.borrow(), None);
 }
 
 #[test]
