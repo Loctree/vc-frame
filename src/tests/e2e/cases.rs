@@ -574,20 +574,24 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     snapshot
 }
 
+fn normalize_client_mode_badge(snapshot: String) -> String {
+    // Mode is client-local: passive/mirrored or idle-auto-locked clients can
+    // paint a different mode badge (e.g. `⚿ L` vs `▷ N`) without changing the
+    // shared session geometry or pane state under test.
+    let client_mode_badge = Regex::new(r"⎮  . [A-Z]   ◉").unwrap();
+    client_mode_badge
+        .replace_all(&snapshot, "⎮  ▷ N   ◉")
+        .to_string()
+}
+
 fn normalize_mirrored_guide_content(snapshot: String) -> String {
     let guide_progress = Regex::new(r" \d+/\d+ ").unwrap();
-    // Mode is client-local: the client that issued the split can still paint
-    // PANE while its passive mirror paints NORMAL. The test owns shared pane
-    // geometry, not each client's transient input mode, so normalize the badge.
-    let client_mode_badge = Regex::new(r"⎮  . [A-Z]   ◉").unwrap();
     let snapshot = guide_progress
         .replace_all(&snapshot, |captures: &regex::Captures| {
             "─".repeat(captures[0].chars().count())
         })
         .to_string();
-    let snapshot = client_mode_badge
-        .replace_all(&snapshot, "⎮  ▷ N   ◉")
-        .to_string();
+    let snapshot = normalize_client_mode_badge(snapshot);
     snapshot
         .split('\n')
         .enumerate()
@@ -3651,7 +3655,8 @@ pub fn watcher_client_functionality() {
     };
 
     let main_client_snapshot = account_for_races_in_snapshot(main_client_snapshot);
-    let watcher_snapshot = account_for_races_in_snapshot(watcher_snapshot);
+    let watcher_snapshot =
+        normalize_client_mode_badge(account_for_races_in_snapshot(watcher_snapshot));
     assert_snapshot!(main_client_snapshot);
     assert_snapshot!(watcher_snapshot);
 }
