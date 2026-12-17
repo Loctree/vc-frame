@@ -23,7 +23,7 @@ use super::remote_runner::{RemoteRunner, RemoteTerminal, Step};
 
 pub const QUIT: [u8; 1] = [17]; // ctrl-q
 pub const ESC: [u8; 1] = [27];
-pub const ENTER: [u8; 2] = [10, 13]; // '\n\r'
+pub const ENTER: [u8; 1] = [13]; // '\r'
 pub const SPACE: [u8; 1] = [32];
 pub const LOCK_MODE: [u8; 1] = [7]; // ctrl-g
 
@@ -543,23 +543,28 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     let snapshot = stabilize_compact_default_tab_label(&snapshot);
     // The status row races through three paints: chip only, chip plus the
     // long shortcut labels, then the same row with the wider published
-    // generation (which compresses those labels). The pane contents are the
-    // assertion; the row itself is not stable across runners.
+    // generation (which compresses those labels), or the compact `g<sha>`
+    // chip when full mode labels shed the semver prefix. The pane contents
+    // are the assertion; the row itself is not stable across runners.
+    let compact_generation_chip =
+        Regex::new(r"(?:^|\s)g[0-9a-f]{7,12}(?:\.dirty)?(?:\s+[?!])?$").unwrap();
     let ends_with_newline = snapshot.ends_with('\n');
     let mut snapshot = snapshot
         .lines()
         .map(|line| {
             let trimmed = line.trim();
-            let chip =
-                trimmed.contains("GEN ?") || trimmed.contains("GEN !") || trimmed.contains("+gSHA");
-            let mode_row = (line.contains("LOCK") || line.contains("PANE") || line.contains("TAB"))
-                && line.contains(" !");
+            let has_pane_border =
+                trimmed.contains('│') || trimmed.contains('┌') || trimmed.contains('└');
+            let chip = trimmed.contains("GEN ?")
+                || trimmed.contains("GEN !")
+                || trimmed.contains("+gSHA")
+                || (!has_pane_border && compact_generation_chip.is_match(trimmed));
+            let mode_row = !has_pane_border
+                && (line.contains("LOCK") || line.contains("PANE") || line.contains("TAB"))
+                && (line.contains(" !") || line.contains(" ?"));
             // Locked mode sometimes paints only the session identity, with
             // no shortcut row and no generation chip yet.
-            let bare_identity = trimmed.ends_with(" !")
-                && !trimmed.contains('│')
-                && !trimmed.contains('┌')
-                && !trimmed.contains('└');
+            let bare_identity = trimmed.ends_with(" !") && !has_pane_border;
             if chip || mode_row || bare_identity {
                 "STATUS"
             } else {
@@ -574,20 +579,24 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     snapshot
 }
 
+fn normalize_client_mode_badge(snapshot: String) -> String {
+    // Mode is client-local: passive/mirrored or idle-auto-locked clients can
+    // paint a different mode badge (e.g. `⚿ L` vs `▷ N`) without changing the
+    // shared session geometry or pane state under test.
+    let client_mode_badge = Regex::new(r"⎮  . [A-Z]   ◉").unwrap();
+    client_mode_badge
+        .replace_all(&snapshot, "⎮  ▷ N   ◉")
+        .to_string()
+}
+
 fn normalize_mirrored_guide_content(snapshot: String) -> String {
     let guide_progress = Regex::new(r" \d+/\d+ ").unwrap();
-    // Mode is client-local: the client that issued the split can still paint
-    // PANE while its passive mirror paints NORMAL. The test owns shared pane
-    // geometry, not each client's transient input mode, so normalize the badge.
-    let client_mode_badge = Regex::new(r"⎮  . [A-Z]   ◉").unwrap();
     let snapshot = guide_progress
         .replace_all(&snapshot, |captures: &regex::Captures| {
             "─".repeat(captures[0].chars().count())
         })
         .to_string();
-    let snapshot = client_mode_badge
-        .replace_all(&snapshot, "⎮  ▷ N   ◉")
-        .to_string();
+    let snapshot = normalize_client_mode_badge(snapshot);
     snapshot
         .split('\n')
         .enumerate()
@@ -784,6 +793,32 @@ fn snapshot_normalization_keeps_generation_semver_and_drops_build_sha() {
         ),
         "STATUS\n"
     );
+}
+
+#[test]
+fn snapshot_normalization_collapses_compact_short_sha_status_rows() {
+    for row in [
+        " ⌃g  LOCK  ⌃p  PANE  ⌃t  TAB  ⌃n  RESIZE  ⌃h  MOVE  ⌃s  SEARCH  ⌃o  SESSION     ...  g8f34893c ?",
+        " ⌃ +g LOCK p PANE t TAB n RESIZE h MOVE s SEARCH o SESSION                          g8f34893c ? ",
+        " F1  LOCK  F2  PANE  F3  TAB  F4  RESIZE  F5  MOVE  F6  SEARCH  ⌥F7  SESSION  ⌃F8  QUIT     g8f34893c ?",
+        " ⌃g  LOCK  ⌃p  PANE  ⌃t  TAB                                                                      g8f34893c !",
+        " ⌃g  LOCK  ⌃p  PANE  ⌃t  TAB                                                                      g8f34893c",
+        "g8f34893c.dirty ?",
+    ] {
+        assert_eq!(
+            account_for_races_in_snapshot(row.to_owned()),
+            "STATUS",
+            "expected compact status bar row to collapse: {row:?}"
+        );
+    }
+
+    for pane_line in ["│ echo LOCK ? │", "│ echo g8f34893c ? │"] {
+        assert_eq!(
+            account_for_races_in_snapshot(pane_line.to_owned()),
+            pane_line,
+            "pane content must not be treated as STATUS: {pane_line:?}"
+        );
+    }
 }
 
 #[test]
@@ -3651,7 +3686,8 @@ pub fn watcher_client_functionality() {
     };
 
     let main_client_snapshot = account_for_races_in_snapshot(main_client_snapshot);
-    let watcher_snapshot = account_for_races_in_snapshot(watcher_snapshot);
+    let watcher_snapshot =
+        normalize_client_mode_badge(account_for_races_in_snapshot(watcher_snapshot));
     assert_snapshot!(main_client_snapshot);
     assert_snapshot!(watcher_snapshot);
 }

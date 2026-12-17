@@ -1057,7 +1057,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
         std::process::exit(1);
     }
 
-    // Field 2026-07-22 (Monika / dragon): abandoned `--server` processes can
+    // Abandoned `--server` processes can
     // spin at high CPU for many hours with zero clients. After daemonize, PPID
     // is always 1 (launchd) — PPID alone is NOT an orphan detector. Arm:
     // (1) SIGTERM/SIGINT → KillSession so plain kill works without SIGKILL

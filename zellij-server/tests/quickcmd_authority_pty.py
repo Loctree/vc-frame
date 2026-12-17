@@ -146,6 +146,11 @@ def main():
         parser.error("--panels-contract requires --context-layers and --frontend-fixture")
     columns = 167 if args.panels_contract else 120
     terminal_rows = 45 if args.panels_contract else 30
+    def assert_quick_position(pane):
+        # Frame may round x and width down independently by one cell.
+        assert 1 <= pane["pane_y"] <= 2, pane
+        assert columns - 1 <= pane["pane_x"] + pane["pane_columns"] <= columns, pane
+
     assert 1 <= args.repeat <= 10 and 0 <= args.resize_burst <= 100
     args.modes = list(args.modes) * args.repeat
     args.output.mkdir(parents=True, exist_ok=False)
@@ -373,9 +378,11 @@ def main():
     def mode_visible(child, mode):
         top, bottom = child["screen"].display[0], child["screen"].display[-1]
         if mode == "normal":
-            return "▷ N" in top and all(word in bottom for word in ("LOCK", "PANE", "TAB", "RESIZE"))
+            return ("▷ N" in top
+                    and all(word in bottom for word in ("LOCK", "PANE", "TAB"))
+                    and any(label in bottom for label in ("RESIZE", "RSIZE")))
         if mode == "tab":
-            return "𝌁 T" in top and "Break out" in bottom
+            return "𝌁 T" in top and all(word in bottom for word in ("TAB", "New", "Move", "Close"))
         if mode == "locked":
             return "⚿ L" in top and "LOCK" in bottom and "PANE" not in bottom
         raise ValueError(mode)
@@ -717,6 +724,7 @@ def main():
             snapshot(f"{index}-{mode}-opened")
             assert chrome(opened) == chrome_before
             assert len(new_panes) == 1 and new_panes[0]["is_floating"], new_panes
+            assert_quick_position(new_panes[0])
             clients_open = cli("action", "list-clients")
             origin_id = before_clients.splitlines()[2].split()[0]
             origin_row = next(row.split() for row in clients_open.splitlines()[1:]
@@ -755,7 +763,12 @@ def main():
                 wait(lambda: "Panels" in active["screen"].display[0], "panels-chip")
                 column = active["screen"].display[0].index("Panels") + 2
                 os.write(active["fd"], f"\x1b[<0;{column};1M\x1b[<0;{column};1m".encode())
-                wait(lambda: "d details" in "\n".join(active["screen"].display[1:-1]),
+                # Narrow drawers elide the end of the shortcut legend.
+                def panels_visible():
+                    body = "\n".join(active["screen"].display[1:-1])
+                    return "Panels ·" in body and "f filter" in body
+
+                wait(panels_visible,
                      "panels-open")
                 def quick_hidden():
                     panes = inventory("context-panels")
@@ -893,7 +906,7 @@ def main():
                      "panel-details-expanded")
                 snapshot("context-details")
                 os.write(active["fd"], b"\x1b")
-                wait(lambda: "d details" not in "\n".join(active["screen"].display[1:-1]),
+                wait(lambda: not panels_visible(),
                      "panels-dismissed")
                 os.write(active["fd"], bytes.fromhex(receipt["shortcut_hex"]))
                 wait(lambda: "❯_ Quick cmd" in "\n".join(active["screen"].display[1:-1]),
@@ -908,6 +921,7 @@ def main():
                 restored = inventory("context-restored")
                 quicks = [p for p in restored if not p["is_plugin"] and p["id"] not in terminal_ids]
                 assert len(quicks) == 1 and quicks[0]["id"] == quick_id and not quicks[0]["is_suppressed"]
+                assert_quick_position(quicks[0])
                 assert (quicks[0]["pane_y"], quicks[0]["pane_rows"]) == (
                     new_panes[0]["pane_y"], new_panes[0]["pane_rows"]), "restored tool moved over content headers"
                 assert all(p["is_suppressed"] for p in restored

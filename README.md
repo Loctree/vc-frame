@@ -54,6 +54,12 @@ The operator surface (`vibecrafted` layout) is organized around three fixed zone
 - **Compact bar top (`compact-bar`):** brand chip, inverted mode chip, fisheye tab ribbons, Voice/Agents, Command Composer (`Cmd+E`), Panels drawer, Quick cmd (`Shift+Cmd+.`), and Typography/Theme controls.
 - **Status bar bottom (`status-bar`):** active-client-scoped `LIVE` run counter, host CPU/MEM/DISK vitals, health, and layout state.
 
+The first interactive `vc-frame` launch offers a four-step operator wizard
+(What this is → How it works → User preferences → Quick start) before the
+workspace. Re-run it with `vc-frame onboard`, or open the loopback form with
+`vc-frame onboard --web`. Finish writes `config.toml` in the config directory;
+Cancel writes nothing.
+
 The Vibecrafted fleet contracts are release-blocking: `list-sessions --no-formatting` keeps `[Created ...]` / `(current)` liveness output, and panes receive `VC_FRAME_PANE_ID` / `VC_FRAME_SESSION_NAME`.
 
 ## How do I install it?

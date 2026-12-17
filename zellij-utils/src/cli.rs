@@ -773,9 +773,21 @@ pub enum Command {
     #[clap(subcommand)]
     Repair(RepairCli),
 
+    /// First-run operator onboarding (terminal wizard, or --web loopback form)
+    #[clap(name = "onboard")]
+    Onboard(OnboardCli),
+
     /// Prepare and admit a native project through its selected Vibecrafted runtime.
     #[clap(name = "prepare-project", hide = true)]
     PrepareProject(PrepareProjectCli),
+}
+
+/// `vc-frame onboard` / `vc-frame onboard --web`
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Args)]
+pub struct OnboardCli {
+    /// Open a loopback HTTP form instead of the terminal wizard
+    #[clap(long, value_parser, takes_value(false))]
+    pub web: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]

@@ -466,12 +466,8 @@ pub fn inventory_for_scope(
     inventory_global(manifest, own_plugin_id, floating_visible)
 }
 
-/// The drawer's scoped inventory over THIS session's manifest. Project is
-/// the whole workspace — every tab (zgłoszenie Macieja 2026-10-05: „project
-/// pokazuje panele całego workspace", not the current tab plus guest-scoped
-/// rows). Global here is the in-session fallback; the drawer upgrades it to
-/// the cross-session truth via [`inventory_across_sessions_with_cwds`] once a
-/// SessionUpdate snapshot exists.
+/// Project covers every tab of this session. Global falls back to this
+/// inventory until a cross-session snapshot arrives.
 pub fn inventory_for_scope_with_cwds(
     manifest: &PaneManifest,
     own_plugin_id: Option<u32>,
@@ -501,10 +497,7 @@ pub fn inventory_across_sessions(
     )
 }
 
-/// Global truth across sessions (zgłoszenie Macieja 2026-10-05: „global
-/// pokazuje panele wszystkich sesji"): the current session's inventory
-/// first, in its own order, then every other session's — each foreign row
-/// stamped with its origin session for display and teleport.
+/// Show local panels first, followed by foreign panels labeled with their session.
 pub fn inventory_across_sessions_with_cwds(
     sessions: &[(String, String, bool, PaneManifest)],
     own_plugin_id: Option<u32>,
@@ -827,8 +820,7 @@ impl PanelDrawer {
             },
             self.rows.len()
         );
-        // Scope chips speak the product chip language (decyzja Macieja
-        // 2026-10-05): selected ◉, unselected ○ — no brackets, no ● bullet.
+        // Selected scope uses ◉ and the other scope uses ○.
         let global_chip = if self.scope == DrawerScope::Global {
             format!("◉ {}", DrawerScope::Global.label())
         } else {
@@ -1448,8 +1440,6 @@ mod tests {
 
     #[test]
     fn project_scope_is_the_whole_workspace_every_tab() {
-        // Zgłoszenie Macieja 2026-10-05: „project pokazuje panele całego
-        // workspace" — all tabs of this session.
         let snap = manifest(&[
             (0, vec![terminal(1, "shell")]),
             (
@@ -1481,8 +1471,6 @@ mod tests {
 
     #[test]
     fn global_scope_spans_sessions_and_stamps_foreign_rows() {
-        // Zgłoszenie Macieja 2026-10-05: „global pokazuje panele wszystkich
-        // sesji" — the SessionUpdate snapshot is the cross-session truth.
         let own = manifest(&[(0, vec![terminal(1, "shell")])]);
         let other = manifest(&[(0, vec![terminal(7, "guest-shell")])]);
         let sessions = vec![
@@ -1636,7 +1624,7 @@ mod tests {
     #[test]
     fn live_command_follows_events_while_launch_snapshot_stays_put() {
         let launch = "junie";
-        let cwd_path = "/Users/operator/.vibecrafted/worktrees/vetcoders/vc-frame/2026_1013/run";
+        let cwd_path = "/workspace/worktrees/example/vc-frame/2025_0101/run";
         let mut cwd = HashMap::new();
         cwd.insert(4, cwd_path.to_owned());
         let pane = |command: &str| {

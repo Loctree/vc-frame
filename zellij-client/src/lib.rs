@@ -468,6 +468,7 @@ pub(crate) enum InputInstruction {
         token: u32,
         reply_bytes: Vec<u8>,
     },
+    HostTerminalClosed,
     Exit,
 }
 
@@ -1311,7 +1312,7 @@ pub fn start_client(
                     Some((instruction, err_ctx)) => {
                         consecutive_unknown_messages_received = 0;
                         err_ctx.update_thread_ctx();
-                        if let ServerToClientMsg::Exit { .. } = instruction {
+                        if should_stop_client_router(&instruction) {
                             should_break = true;
                         }
                         send_client_instructions.send(instruction.into()).unwrap();
@@ -2013,6 +2014,35 @@ mod workspace_projection_readiness_tests {
             "busy-host send must stay bounded, elapsed {:?}",
             started.elapsed()
         );
+    }
+}
+
+fn should_stop_client_router(instruction: &ServerToClientMsg) -> bool {
+    matches!(
+        instruction,
+        ServerToClientMsg::Exit { .. } | ServerToClientMsg::SwitchSession { .. }
+    )
+}
+
+#[cfg(test)]
+mod router_lifecycle_tests {
+    use super::should_stop_client_router;
+    use zellij_utils::data::ConnectToSession;
+    use zellij_utils::ipc::{ExitReason, ServerToClientMsg};
+
+    #[test]
+    fn client_router_stops_on_exit_and_switch_session() {
+        assert!(should_stop_client_router(&ServerToClientMsg::Exit {
+            exit_reason: ExitReason::Normal,
+        }));
+        assert!(should_stop_client_router(
+            &ServerToClientMsg::SwitchSession {
+                connect_to_session: ConnectToSession::default(),
+            }
+        ));
+        assert!(!should_stop_client_router(
+            &ServerToClientMsg::UnblockInputThread
+        ));
     }
 }
 

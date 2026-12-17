@@ -69,6 +69,11 @@ impl CliAssets {
             let cwd = self.cwd.clone().or_else(|| std::env::current_dir().ok());
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let cwd = cwd.as_deref().filter(|cwd| Some(*cwd) != home.as_deref());
+            // Older checkpoints can still hold one-shot launches. Discard these
+            // before the force-run override, never on a fresh layout.
+            for (_, root, floating) in &mut layout.tabs {
+                crate::session_serialization::forget_saved_launch_tickets(root, floating);
+            }
             layout.normalize_host_home(cwd);
         }
 

@@ -481,9 +481,7 @@ mod tests {
     #[test]
     fn dispatch_worktree_repo_is_not_confused_with_the_cut_id() {
         assert_eq!(
-            repository_basename(
-                "/Users/operator/.vibecrafted/worktrees/vetcoders/vc-frame/2026_0827/FUX"
-            ),
+            repository_basename("/workspace/worktrees/example/vc-frame/2025_0101/Demo"),
             "vc-frame"
         );
         assert_eq!(repository_basename("/srv/work/vibecrafted"), "vibecrafted");
