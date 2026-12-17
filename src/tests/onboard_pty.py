@@ -523,6 +523,12 @@ def _reap_stale_vco_dirs() -> None:
 
 def main() -> int:
     bin_path = _bin()
+    if sys.platform == "darwin":
+        # A newly linked debug executable can spend the entire prompt budget
+        # in dyld. Measure that first launch separately from TUI interaction.
+        started = time.monotonic()
+        subprocess.run([bin_path, "--version"], check=True)
+        print(f"first launch took {time.monotonic() - started:.2f}s", flush=True)
     _reap_stale_vco_dirs()
     cases = os.environ.get("VC_FRAME_ONBOARD_PTY_CASE", "all")
     if cases in ("all", "cancel"):
