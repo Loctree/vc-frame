@@ -52,6 +52,45 @@ struct PaneNodeAttributes<'a> {
     has_children: bool,
 }
 
+// A bridge launch ticket belongs to a single invocation. Check only env's
+// assignment prefix: a later argument may be literal text for another command.
+fn forget_launch_ticket(run: &mut Option<Run>, contents: &mut Option<String>) {
+    let Some(Run::Command(command)) = run else {
+        return;
+    };
+    if command.command != std::path::Path::new("/usr/bin/env")
+        && command.command != std::path::Path::new("env")
+    {
+        return;
+    }
+    for arg in &command.args {
+        let Some((key, value)) = arg.split_once('=') else {
+            break;
+        };
+        if key == "X9BUS_LAUNCH_TICKET" && !value.is_empty() {
+            *run = command.cwd.clone().map(Run::Cwd);
+            *contents = None;
+            break;
+        }
+    }
+}
+
+pub(crate) fn forget_saved_launch_tickets(
+    root: &mut TiledPaneLayout,
+    floating: &mut [FloatingPaneLayout],
+) {
+    fn tiled(pane: &mut TiledPaneLayout) {
+        forget_launch_ticket(&mut pane.run, &mut pane.pane_initial_contents);
+        for child in &mut pane.children {
+            tiled(child);
+        }
+    }
+    tiled(root);
+    for pane in floating {
+        forget_launch_ticket(&mut pane.run, &mut pane.pane_initial_contents);
+    }
+}
+
 pub fn serialize_session_layout(
     mut global_layout_manifest: GlobalLayoutManifest,
 ) -> Result<(String, BTreeMap<String, String>), &'static str> {
@@ -155,8 +194,10 @@ fn serialize_tab(
     serialized_tab.push(KdlEntry::new_prop("canvas_state", "materialized"));
     let mut serialized_tab_children = KdlDocument::new();
     match get_tiled_panes_layout_from_panegeoms(&tiled_panes, None) {
-        Some(tiled_panes_layout) => {
-            let floating_panes_layout = get_floating_panes_layout_from_panegeoms(&floating_panes);
+        Some(mut tiled_panes_layout) => {
+            let mut floating_panes_layout =
+                get_floating_panes_layout_from_panegeoms(&floating_panes);
+            forget_saved_launch_tickets(&mut tiled_panes_layout, &mut floating_panes_layout);
             let tiled_panes = if tiled_panes_layout.children_split_direction
                 != SplitDirection::default()
                 || tiled_panes_layout.children_are_stacked
@@ -1294,6 +1335,84 @@ mod tests {
     use insta::assert_snapshot;
     use serde_json::Value;
     use std::collections::HashMap;
+    #[test]
+    fn launch_ticket_is_removed_only_when_resurrecting_a_saved_command() {
+        use crate::data::LayoutInfo;
+        use crate::input::cli_assets::CliAssets;
+        let raw = r#"layout {
+            tab name="project" {
+                pane split_direction="vertical" {
+                    pane command="/usr/bin/env" cwd="/project" {
+                        args "PATH=/bin" "X9BUS_LAUNCH_TICKET=once" "x9run" "init"
+                        start_suspended true
+                    }
+                    pane command="env" {
+                        args "printf" "X9BUS_LAUNCH_TICKET=text"
+                        start_suspended true
+                    }
+                }
+                floating_panes {
+                    pane command="env" {
+                        args "X9BUS_LAUNCH_TICKET=once" "x9run"
+                        start_suspended true
+                    }
+                }
+            }
+        }"#;
+        let mut assets = CliAssets {
+            layout: Some(LayoutInfo::Stringified(raw.into())),
+            should_ignore_config: true,
+            ..Default::default()
+        };
+        let (_, fresh) = assets.load_config_and_layout();
+        assert!(matches!(fresh.tabs[0].2[0].run, Some(Run::Command(_))));
+        assets.is_resurrection = true;
+        for force in [false, true] {
+            assets.force_run_layout_commands = force;
+            let (_, restored) = assets.load_config_and_layout();
+            let (name, root, floating) = &restored.tabs[0];
+            assert_eq!(name.as_deref(), Some("project"));
+            let leaves = root.extract_run_instructions();
+            assert_eq!(leaves[0], Some(Run::Cwd("/project".into())));
+            assert!(matches!(&leaves[1], Some(Run::Command(c)) if c.hold_on_start != force));
+            assert!(floating[0].run.is_none());
+        }
+    }
+
+    #[test]
+    fn launch_ticket_not_saved_in_session_layout_or_scrollback() {
+        use crate::input::command::RunCommand;
+        let pane = PaneLayoutManifest {
+            run: Some(Run::Command(RunCommand {
+                command: "/usr/bin/env".into(),
+                args: vec!["X9BUS_LAUNCH_TICKET=once".into(), "x9run".into()],
+                ..Default::default()
+            })),
+            cwd: Some("/project".into()),
+            pane_contents: Some("Waiting to run: old invocation".into()),
+            geom: PaneGeom {
+                rows: Dimension::fixed(20),
+                cols: Dimension::fixed(80),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tab = TabLayoutManifest {
+            tiled_panes: vec![pane.clone()],
+            floating_panes: vec![pane],
+            ..Default::default()
+        };
+        let (raw, contents) = serialize_session_layout(GlobalLayoutManifest {
+            tabs: vec![("project".into(), tab)],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!raw.contains("X9BUS_LAUNCH_TICKET"));
+        assert!(!raw.contains("x9run"));
+        assert!(contents.is_empty());
+        assert_eq!(raw.matches("/project").count(), 2, "{raw}");
+    }
+
     const PANEGEOMS_JSON: &[&[&str]] = &[
         &[
             r#"{ "x": 0, "y": 1, "rows": { "constraint": "Percent(100.0)", "inner": 43 }, "cols": { "constraint": "Percent(100.0)", "inner": 211 }, "is_stacked": false }"#,
