@@ -23,7 +23,10 @@
 #   or ~/.config/vc-frame/vc-composer.sh
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="${HOME}/.config/vetcoders/frontier/vc-frame"
+if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
+  SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+fi
 resolve_tool() {
   local name="$1"
   local candidate
@@ -66,6 +69,7 @@ seed="${VC_COMPOSER_SEED:-1}"
 if [[ "$seed" != "0" && -n "$PASTE_STACK" ]]; then
   "$PASTE_STACK" top "$f" || true
 fi
+seeded_draft="$(cat -- "$f")"
 
 wrap_line='set nowrap'
 if [[ "${VC_COMPOSER_WRAP:-0}" == "1" ]]; then
@@ -259,9 +263,21 @@ if [[ -s "$yank_file" ]]; then
 fi
 
 if [[ -s "$f" ]]; then
+  draft="$(cat -- "$f")"
+  if declare -F composer_is_peer_send >/dev/null && composer_is_peer_send "$draft"; then
+    # Quitting an unchanged seeded draft must never send a message.
+    [[ "$draft" != "$seeded_draft" ]] || exit 0
+    if ! composer_send "$draft"; then
+      unsent_draft=$f
+      f=
+      composer_keep_draft "$unsent_draft"
+      exit 1
+    fi
+    exit 0
+  fi
   if [[ -n "$PASTE_STACK" ]]; then
     "$PASTE_STACK" push "$f" || true
   fi
   vc-frame action toggle-floating-panes || true
-  vc-frame action write-chars "$(cat -- "$f")"
+  vc-frame action write-chars "$draft"
 fi
