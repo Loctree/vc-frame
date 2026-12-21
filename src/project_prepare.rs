@@ -80,7 +80,7 @@ fn prepare_project(opts: &CliArgs, request: &PrepareProjectCli) -> Result<Admiss
     if let Some(name) = &request.requested_session {
         validate_session_name(name)?;
         if name == "vc-host" {
-            return Err("the enclosing host is not a project destination".to_owned());
+            return Err("vc-host is reserved. Choose a different session name.".to_owned());
         }
     }
     let layout = retained_layout(opts, request.layout_json.as_deref())?;
@@ -92,13 +92,13 @@ fn prepare_project(opts: &CliArgs, request: &PrepareProjectCli) -> Result<Admiss
 
 fn project_root(root: &Path) -> Result<PathBuf, String> {
     if !root.is_absolute() {
-        return Err("project root must be an absolute directory".to_owned());
+        return Err("Use the full path to the project folder.".to_owned());
     }
-    let root = root
-        .canonicalize()
-        .map_err(|error| format!("project root is unavailable: {error}"))?;
+    let root = root.canonicalize().map_err(|error| {
+        format!("Check that you can access the project folder, then try again. {error}")
+    })?;
     if !root.is_dir() {
-        return Err("project root is not a directory".to_owned());
+        return Err("Choose a project folder instead of a file.".to_owned());
     }
     Ok(root)
 }
@@ -107,22 +107,22 @@ fn selected_runtime() -> Result<SelectedRuntime, String> {
     let raw = std::env::var_os("VIBECRAFTED_RUNTIME_ROOT")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            "a selected Vibecrafted Runtime Pack is required; ordinary native Frame sessions do not claim project ownership".to_owned()
+            "This Frame session was started without the Vibecrafted runtime. Open the project from Vibecrafted and try again.".to_owned()
         })?;
     let root = PathBuf::from(raw);
     if !root.is_absolute() {
-        return Err("selected runtime root must be an absolute physical generation".to_owned());
+        return Err("Frame received an invalid Vibecrafted installation path. Start Frame from Vibecrafted and try again.".to_owned());
     }
     for ancestor in root.ancestors() {
         let metadata = std::fs::symlink_metadata(ancestor)
-            .map_err(|error| format!("selected runtime is unavailable: {error}"))?;
+            .map_err(|error| format!("Frame cannot find or access the Vibecrafted runtime. Run `vibecrafted doctor` to check the installation. {error}"))?;
         if metadata.file_type().is_symlink() {
-            return Err("selected runtime root must not traverse symbolic links".to_owned());
+            return Err("Frame was pointed at a shortcut to the Vibecrafted installation. Start Frame from Vibecrafted and try again.".to_owned());
         }
     }
     let root = root
         .canonicalize()
-        .map_err(|error| format!("selected runtime is unavailable: {error}"))?;
+        .map_err(|error| format!("Frame cannot find or access the Vibecrafted runtime. Run `vibecrafted doctor` to check the installation. {error}"))?;
     let python = root.join(if cfg!(windows) {
         "bin/python.exe"
     } else {
@@ -136,17 +136,16 @@ fn selected_runtime() -> Result<SelectedRuntime, String> {
     let facade = root.join("vibecrafted-core/vibecrafted_core/runtime/shell/vetcoders.sh");
     if !python.is_file() || !frame_entry.is_file() || !facade.is_file() {
         return Err(
-            "selected Runtime Pack is incomplete (Python, Frame or workspace facade missing)"
-                .to_owned(),
+            "The Vibecrafted installation is missing files needed to open projects. Reinstall Vibecrafted and try again.".to_owned(),
         );
     }
     for ancestor in facade.ancestors() {
         if std::fs::symlink_metadata(ancestor)
-            .map_err(|error| format!("selected runtime facade is unavailable: {error}"))?
+            .map_err(|error| format!("Frame cannot access the Vibecrafted files needed to open projects. Run `vibecrafted doctor` to check the installation. {error}"))?
             .file_type()
             .is_symlink()
         {
-            return Err("selected runtime workspace facade must be physical".to_owned());
+            return Err("Required Vibecrafted files were replaced by shortcuts. Reinstall Vibecrafted and try again.".to_owned());
         }
     }
     let executable = std::env::current_exe()
@@ -163,9 +162,11 @@ fn selected_runtime() -> Result<SelectedRuntime, String> {
 fn ensure_physical_path(path: &Path, label: &str) -> Result<(), String> {
     for ancestor in path.ancestors() {
         let metadata = std::fs::symlink_metadata(ancestor)
-            .map_err(|error| format!("{label} is unavailable: {error}"))?;
+            .map_err(|error| format!("Frame cannot access {label}. Run `vibecrafted doctor` to check the installation. {error}"))?;
         if metadata.file_type().is_symlink() {
-            return Err(format!("{label} must be physical"));
+            return Err(format!(
+                "Frame found a shortcut where it expected {label}. Reinstall Vibecrafted and try again."
+            ));
         }
     }
     Ok(())
@@ -190,7 +191,7 @@ fn validate_runtime_engine(
         ensure_physical_path(&installed_engine, "selected Frame runtime")?;
         if installed_engine.canonicalize().ok().as_deref() != Some(executable) {
             return Err(
-                "this Frame engine does not belong to the selected Runtime Pack".to_owned(),
+                "This copy of Frame does not match the Vibecrafted runtime. Start Frame from your Vibecrafted installation and try again.".to_owned(),
             );
         }
         return Ok(());
@@ -205,16 +206,19 @@ fn validate_runtime_engine(
     if external_resolver.is_file() {
         // Unbundled Darwin Runtime Packs delegate `bin/vc-frame` to an
         // independently released binary resolved by `external_products.py frame`.
-        ensure_physical_path(frame_entry, "selected Frame entry")?;
-        ensure_physical_path(python, "selected runtime Python")?;
-        ensure_physical_path(&external_resolver, "selected external product resolver")?;
+        ensure_physical_path(frame_entry, "the Frame launcher")?;
+        ensure_physical_path(python, "Vibecrafted's Python installation")?;
+        ensure_physical_path(
+            &external_resolver,
+            "Vibecrafted's helper script for locating Frame",
+        )?;
         let output = Command::new(python)
             .args(["-I", "-B"])
             .arg(&external_resolver)
             .arg("frame")
             .stdin(Stdio::null())
             .output()
-            .map_err(|error| format!("cannot resolve selected Frame engine: {error}"))?;
+            .map_err(|error| format!("Vibecrafted could not locate its copy of Frame. Run `vibecrafted doctor` to check the installation. {error}"))?;
         if output.status.success() {
             let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             if !resolved.is_empty()
@@ -224,7 +228,7 @@ fn validate_runtime_engine(
             }
         }
     }
-    Err("this Frame engine does not belong to the selected Runtime Pack".to_owned())
+    Err("This copy of Frame does not match the Vibecrafted runtime. Start Frame from your Vibecrafted installation and try again.".to_owned())
 }
 
 fn retained_layout(opts: &CliArgs, serialized: Option<&str>) -> Result<Option<PathBuf>, String> {
@@ -250,7 +254,7 @@ fn retained_layout(opts: &CliArgs, serialized: Option<&str>) -> Result<Option<Pa
         LayoutInfo::Stringified(raw) => Ok(("selected layout".to_owned(), raw, None)),
         LayoutInfo::Url(_) => {
             return Err(
-                "remote project layouts require explicit local review before admission".to_owned(),
+                "This layout is hosted online. Review it and save a local copy, then select that copy and try again.".to_owned(),
             );
         },
     }
@@ -301,7 +305,7 @@ fn owner_admission(
                 .unwrap_or(true)
         })
     {
-        return Err("selected-runtime project preparation API is unavailable".to_owned());
+        return Err("The Vibecrafted runtime is missing a valid project setup tool. Reinstall Vibecrafted and try again.".to_owned());
     }
     let runtime_bin = runtime.root.join("bin");
     // Frame adds its contract component to the environment's socket base.
@@ -309,7 +313,7 @@ fn owner_admission(
     // platform default, so the owner cannot select another namespace.
     let socket_base = ZELLIJ_SOCK_DIR
         .parent()
-        .ok_or_else(|| "native session namespace has no socket base".to_owned())?;
+        .ok_or_else(|| "Frame could not determine where to find project sessions. Start Frame from Vibecrafted and try again.".to_owned())?;
     let mut path = vec![runtime_bin.clone()];
     if let Some(inherited) = std::env::var_os("PATH") {
         path.extend(std::env::split_paths(&inherited));
@@ -346,18 +350,18 @@ fn owner_admission(
     }
     let output = command
         .output()
-        .map_err(|error| format!("cannot invoke selected-runtime project owner: {error}"))?;
+        .map_err(|error| format!("Frame could not start Vibecrafted's project setup tool. Run `vibecrafted doctor` to check the installation. {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "selected-runtime project owner refused preparation ({}): {}",
+            "Vibecrafted setup failed ({}). Check the error before retrying. {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let receipt: OwnerAdmission = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("invalid selected-runtime admission receipt: {error}"))?;
+        .map_err(|error| format!("Frame could not read the project setup response. Use a matching Frame and Vibecrafted installation, then try again. {error}"))?;
     if receipt.native_session_name != receipt.operator_session {
-        return Err("workspace owner returned conflicting native session identities".to_owned());
+        return Err("Vibecrafted reported two different names for the project session. Start Frame from Vibecrafted and try again.".to_owned());
     }
     let namespace = normalize_socket_namespace(&receipt.socket_dir, &ZELLIJ_SOCK_DIR)?;
     Ok(Admission {
@@ -376,24 +380,24 @@ fn owner_admission(
 fn normalize_socket_namespace(raw: &str, expected: &Path) -> Result<PathBuf, String> {
     let raw = Path::new(raw);
     if !raw.is_absolute() {
-        return Err("workspace owner returned a relative native socket namespace".to_owned());
+        return Err("Vibecrafted did not provide a full path to the Frame session directory. Start Frame from Vibecrafted and try again.".to_owned());
     }
     let expected = expected
         .canonicalize()
-        .map_err(|error| format!("native session namespace is unavailable: {error}"))?;
+        .map_err(|error| format!("Frame cannot access its session directory. Start Frame from Vibecrafted and try again. {error}"))?;
     let contract = expected
         .file_name()
-        .ok_or_else(|| "native session namespace has no contract component".to_owned())?;
+        .ok_or_else(|| "Frame's session directory is missing its version folder. Start Frame from Vibecrafted and try again.".to_owned())?;
     let namespace = raw.join(contract).canonicalize().ok();
     if namespace.as_ref() == Some(&expected) {
         return Ok(expected);
     }
-    Err("workspace owner returned a different native session namespace".to_owned())
+    Err("Vibecrafted did not use this Frame session directory. Start Frame from the matching Vibecrafted installation and try again.".to_owned())
 }
 
 fn validate_admission(admission: &Admission, root: &Path, socket_dir: &Path) -> Result<(), String> {
     if admission.schema != ADMISSION_SCHEMA {
-        return Err("workspace owner returned an unsupported admission receipt".to_owned());
+        return Err("Frame cannot use this version of Vibecrafted's project setup response. Update Vibecrafted and launch its matching copy of Frame.".to_owned());
     }
     for value in [
         &admission.session_name,
@@ -406,12 +410,12 @@ fn validate_admission(admission: &Admission, root: &Path, socket_dir: &Path) -> 
         &admission.build_id,
     ] {
         if value.trim().is_empty() {
-            return Err("workspace owner returned an incomplete admission receipt".to_owned());
+            return Err("Vibecrafted did not return all the details Frame needs to open the project session. Start Frame from Vibecrafted and try again.".to_owned());
         }
     }
     validate_session_name(&admission.session_name)?;
     if admission.session_name == "vc-host" {
-        return Err("workspace owner returned the enclosing host instead of a project".to_owned());
+        return Err("Vibecrafted returned the reserved vc-host session. If you entered a session name, choose a different one and try again.".to_owned());
     }
     if Path::new(&admission.workspace_root)
         .canonicalize()
@@ -419,18 +423,18 @@ fn validate_admission(admission: &Admission, root: &Path, socket_dir: &Path) -> 
         .as_deref()
         != Some(root)
     {
-        return Err("workspace owner returned a different project root".to_owned());
+        return Err("Vibecrafted returned a different project folder. Select the intended folder again before retrying.".to_owned());
     }
     let expected = socket_dir
         .canonicalize()
-        .map_err(|error| format!("native session namespace is unavailable: {error}"))?;
+        .map_err(|error| format!("Frame cannot access its session directory. Start Frame from Vibecrafted and try again. {error}"))?;
     if Path::new(&admission.socket_dir)
         .canonicalize()
         .ok()
         .as_ref()
         != Some(&expected)
     {
-        return Err("workspace owner returned a different native session namespace".to_owned());
+        return Err("Vibecrafted did not use this Frame session directory. Start Frame from the matching Vibecrafted installation and try again.".to_owned());
     }
     Ok(())
 }
@@ -441,7 +445,10 @@ fn validate_native_destination(
 ) -> Result<(), String> {
     let socket = Path::new(&admission.socket_dir).join(&admission.session_name);
     if probe_socket_ownership(&socket) != SocketOwnership::Live {
-        return Err("admitted native session is not live in its claimed namespace".to_owned());
+        return Err(
+            "Frame could not reach the project session. Open the project again from Vibecrafted."
+                .to_owned(),
+        );
     }
     let output = Command::new(&runtime.frame_entry)
         .args([
@@ -455,24 +462,24 @@ fn validate_native_destination(
         .env("ZELLIJ_SOCKET_DIR", ZELLIJ_SOCK_DIR.parent().unwrap())
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("cannot inspect admitted native session: {error}"))?;
+        .map_err(|error| format!("Frame could not check the project session. Open the project again from Vibecrafted. {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "cannot inspect admitted native session: {}",
+            "Frame could not check the project session. Open the project again from Vibecrafted. {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
     let inventory: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("invalid admitted native session inventory: {error}"))?;
+        .map_err(|error| format!("Frame could not read the project session's tab list. Start Frame from the matching Vibecrafted installation and try again. {error}"))?;
     let tabs = inventory
         .as_array()
         .filter(|tabs| !tabs.is_empty())
-        .ok_or_else(|| "admitted native session has no initial tabs".to_owned())?;
+        .ok_or_else(|| "Frame could not find any tabs in the project session. Open the project again from Vibecrafted.".to_owned())?;
     if tabs.iter().any(|tab| {
         tab.get("session_incarnation").and_then(Value::as_str)
             != Some(admission.session_incarnation.as_str())
     }) {
-        return Err("native session incarnation differs from its admission receipt".to_owned());
+        return Err("The project session changed while Frame was opening it. Open the project again from Vibecrafted.".to_owned());
     }
     Ok(())
 }
