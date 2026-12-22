@@ -14,8 +14,8 @@
 //!
 //! - [`doctor`] reads. It compares the *effective* contract against the one
 //!   shipped in the assets and reports. It writes no byte, anywhere.
-//! - [`repair`] writes exactly one file — the user config — and only after a
-//!   timestamped backup.
+//! - [`repair`] updates the user config after saving a timestamped backup and
+//!   prunes older backups.
 //!
 //! The diff is semantic, not textual: both sides are run through the real
 //! config parser and compared as `InputMode → key → actions` maps, so a
@@ -2041,11 +2041,64 @@ fn unique_backup_path(config_path: &Path, now: SystemTime) -> PathBuf {
         .to_owned();
     let mut candidate = base.clone();
     let mut n = 1usize;
-    while candidate.exists() {
+    while std::fs::symlink_metadata(&candidate).is_ok() {
         n += 1;
         candidate = base.with_file_name(format!("{base_name}-{n}"));
     }
     candidate
+}
+
+/// Find the existing repair backups for this config before publishing a new one.
+fn existing_config_backups(config_path: &Path) -> Vec<PathBuf> {
+    let file_name = config_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(DEFAULT_CONFIG_FILE_NAME);
+    let prefix = format!("{file_name}.bak-");
+    let dir = config_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let Some(stamp) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+                return false;
+            };
+            let mut parts = stamp.splitn(3, '-');
+            let date = parts.next().unwrap_or_default();
+            let time = parts.next().unwrap_or_default();
+            date.len() == 8
+                && time.len() == 6
+                && date
+                    .bytes()
+                    .chain(time.bytes())
+                    .all(|byte| byte.is_ascii_digit())
+                && parts.next().is_none_or(|suffix| {
+                    !suffix.starts_with('0')
+                        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                        && suffix.parse::<usize>().is_ok_and(|number| number >= 2)
+                })
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Stage a complete, synced copy with the config's permissions.
+fn stage_config(path: &Path, bytes: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut tmp = tempfile::NamedTempFile::new_in(dir.unwrap_or_else(|| Path::new(".")))?;
+    tmp.write_all(bytes)?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        tmp.as_file().set_permissions(meta.permissions())?;
+    }
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
 }
 
 /// Write via a temp file in the same directory + fsync + atomic rename.
@@ -2056,14 +2109,10 @@ fn unique_backup_path(config_path: &Path, now: SystemTime) -> PathBuf {
 /// untouched — never a half-config. Permissions are carried over from the
 /// original so a `0600` config stays `0600`.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let mut tmp = tempfile::NamedTempFile::new_in(dir.unwrap_or_else(|| Path::new(".")))?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        std::fs::set_permissions(tmp.path(), meta.permissions())?;
-    }
-    tmp.persist(path).map(|_| ()).map_err(|error| error.error)
+    stage_config(path, bytes)?
+        .persist(path)
+        .map(|_| ())
+        .map_err(|error| error.error)
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC, without pulling in a date library.
@@ -2088,7 +2137,7 @@ fn today(now: SystemTime) -> String {
         .collect()
 }
 
-/// Treat what `doctor` diagnosed. Writes the user config and nothing else.
+/// Treat what `doctor` diagnosed by backing up and updating the user config.
 pub fn repair(opts: &CliArgs, what: &RepairCli) -> i32 {
     let RepairCli::KeyBindings { dry_run } = what;
     let Some(path) = user_config_path(opts) else {
@@ -2177,7 +2226,12 @@ fn repair_key_bindings_at(
         let _ = writeln!(out, "dry run — nothing was written.");
         let _ = writeln!(out, "would back up: {} → {backup_name}", path.display());
     } else {
-        if let Err(error) = std::fs::copy(path, &backup) {
+        // Snapshot the old names so we leave backups published by other repairs
+        // after this scan alone. Publish without clobbering an occupied name.
+        let old_backups = existing_config_backups(path);
+        let saved = stage_config(path, raw.as_bytes())
+            .and_then(|tmp| tmp.persist_noclobber(&backup).map_err(|error| error.error));
+        if let Err(error) = saved {
             let _ = writeln!(
                 out,
                 "aborted: could not back up {} to {} ({error}). Nothing was written.",
@@ -2185,6 +2239,14 @@ fn repair_key_bindings_at(
                 backup.display()
             );
             return 2;
+        }
+        for old_backup in old_backups {
+            // A sibling may have disappeared or changed type since the scan.
+            if old_backup.file_name() != backup.file_name()
+                && std::fs::symlink_metadata(&old_backup).is_ok_and(|meta| meta.is_file())
+            {
+                let _ = std::fs::remove_file(old_backup);
+            }
         }
         let _ = writeln!(
             out,
@@ -2536,7 +2598,7 @@ layout_dir "{}"
     }
 
     #[test]
-    fn two_repairs_in_the_same_second_keep_both_backups() {
+    fn an_existing_backup_gets_a_same_second_collision_suffix() {
         // The backup stamp has one-second resolution; the second repair
         // must step aside (-2 suffix), never overwrite the first backup.
         let dir = tempfile::tempdir().unwrap();
@@ -2964,6 +3026,51 @@ layout_dir "{}"
             ),
             "{report}"
         );
+    }
+
+    #[test]
+    fn repair_keeps_only_the_latest_backup_and_preserves_unrelated_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.kdl");
+        let now = at(1_767_398_400);
+        let first = backup_path(&path, now);
+        let older = dir.path().join("config.kdl.bak-20260101-000000");
+        let older_collision = dir.path().join("config.kdl.bak-20260101-000000-2");
+        for backup in [&older, &older_collision, &first] {
+            std::fs::write(backup, "old backup").unwrap();
+        }
+        let unrelated = dir.path().join("config.kdl.bak-manual");
+        let other_config = dir.path().join("other.kdl.bak-20260101-000000");
+        for entry in [&unrelated, &other_config] {
+            std::fs::write(entry, "keep me").unwrap();
+        }
+        let directory = dir.path().join("config.kdl.bak-20251230-000000");
+        std::fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        let link = {
+            let link = dir.path().join("config.kdl.bak-20251231-000000");
+            std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+            link
+        };
+        let latest = unique_backup_path(&path, now);
+
+        std::fs::write(&path, FROZEN_DUMP).unwrap();
+        assert_eq!(
+            repair_key_bindings_at(&path, false, now, &mut Vec::new()),
+            0
+        );
+
+        assert_eq!(existing_config_backups(&path), vec![latest.clone()]);
+        assert_eq!(std::fs::read_to_string(latest).unwrap(), FROZEN_DUMP);
+        assert!(!older.exists());
+        assert!(!older_collision.exists());
+        assert!(!first.exists());
+        for entry in [unrelated.clone(), other_config] {
+            assert_eq!(std::fs::read_to_string(entry).unwrap(), "keep me");
+        }
+        assert!(directory.is_dir());
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(link).unwrap(), unrelated);
     }
 
     #[test]
