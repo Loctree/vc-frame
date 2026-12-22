@@ -75,7 +75,8 @@ fn format_project_open_error(stderr: &[u8]) -> String {
     let detail = String::from_utf8_lossy(stderr);
     let detail = detail.trim();
     if detail.is_empty() {
-        return "The selected runtime refused project preparation. The current session was preserved.".to_owned();
+        return "Vibecrafted could not open the project. Try again or run `vibecrafted doctor`."
+            .to_owned();
     }
     if detail.starts_with("Project could not be opened:") {
         return detail.chars().take(1600).collect();
@@ -115,14 +116,16 @@ impl State {
                 let directory = PathBuf::from(get_layout_dir());
                 if !directory.is_absolute() {
                     self.show_error(
-                        "The source layout directory is unavailable; project preparation refused.",
+                        "Frame cannot find the layout folder. Choose a built-in layout and try again.",
                     );
                     return;
                 }
                 *name = directory.join(&*name).to_string_lossy().into_owned();
             }
             let Ok(json) = serde_json::to_string(&layout) else {
-                self.show_error("The selected layout could not be sent to the project owner.");
+                self.show_error(
+                    "Frame could not use the selected layout. Choose another layout and try again.",
+                );
                 return;
             };
             argv.extend(["--layout-json".to_owned(), json]);
@@ -207,7 +210,7 @@ impl State {
                 }
                 match serde_json::from_slice::<ProjectAdmission>(stdout) {
                     Ok(admission) if admission.complete() => pending.admission = Some(admission),
-                    _ => return Some(self.reject_project_open("Project preparation returned no complete admission receipt; navigation refused.")),
+                    _ => return Some(self.reject_project_open("Frame could not verify the project session. Open it again from Vibecrafted.")),
                 }
                 // A successful owner result is still checked against fresh native
                 // inventory, including incarnation, before moving this frontend.
@@ -250,7 +253,7 @@ impl State {
             || (self.is_web_client && !session.web_clients_allowed)
         {
             return self
-                .reject_project_open("The admitted project session changed; navigation refused.");
+                .reject_project_open("Frame could not switch to the project session. It may have changed or require the terminal. Open the project again from Vibecrafted.");
         }
         let name = admission.session_name.clone();
         let incarnation = admission.session_incarnation.clone();
@@ -426,7 +429,7 @@ mod tests {
         );
         assert_eq!(
             format_project_open_error(b"   "),
-            "The selected runtime refused project preparation. The current session was preserved."
+            "Vibecrafted could not open the project. Try again or run `vibecrafted doctor`."
         );
     }
 }
