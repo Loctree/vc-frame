@@ -23,7 +23,7 @@ use super::remote_runner::{RemoteRunner, RemoteTerminal, Step};
 
 pub const QUIT: [u8; 1] = [17]; // ctrl-q
 pub const ESC: [u8; 1] = [27];
-pub const ENTER: [u8; 2] = [10, 13]; // '\n\r'
+pub const ENTER: [u8; 1] = [13]; // '\r'
 pub const SPACE: [u8; 1] = [32];
 pub const LOCK_MODE: [u8; 1] = [7]; // ctrl-g
 
@@ -284,16 +284,19 @@ fn blank_inline_base_ribbon(snapshot: &str) -> String {
     lines
 }
 
-/// A background "Workspace" session is created beside the e2e session and
-/// sometimes is still absent when the snapshot lands. Drop that one unfocused
-/// row, renumber the e2e session back to `01`, and shift only the left rail
-/// so the pane text stays on the same lines.
+/// A background workspace session is created beside the e2e session and
+/// sometimes is still absent when the snapshot lands. Its friendly title is
+/// `Workspace` (empty name or a generated UUID). The rail now prints the raw
+/// session name from `vc-frame ls`, so the same row can read `01 ○`,
+/// `01 ○ Workspace`, or `01 ○ <uuid>`. Drop that one unfocused row, renumber
+/// the e2e session back to `01`, and shift only the left rail so the pane
+/// text stays on the same lines.
 fn drop_optional_unfocused_workspace_session(snapshot: &str) -> String {
     let ends_with_newline = snapshot.ends_with('\n');
     let mut lines: Vec<String> = snapshot.lines().map(str::to_owned).collect();
     let Some(row) = lines.iter().position(|line| {
         line.split_once('│')
-            .is_some_and(|(left, _)| left.trim() == "01 ○ Workspace")
+            .is_some_and(|(left, _)| is_optional_workspace_rail_cell(left))
     }) else {
         return snapshot.to_owned();
     };
@@ -342,6 +345,21 @@ fn drop_optional_unfocused_workspace_session(snapshot: &str) -> String {
         joined.push('\n');
     }
     joined
+}
+
+fn is_optional_workspace_rail_cell(left: &str) -> bool {
+    let left = left.trim();
+    if left == "01 ○" || left == "01 ○ Workspace" {
+        return true;
+    }
+    let Some(name) = left.strip_prefix("01 ○ ") else {
+        return false;
+    };
+    // `friendly_session_title` still calls an empty name or a UUID "Workspace".
+    // A clipped UUID is only hex and hyphens; real e2e session names are not.
+    name == "Workspace"
+        || (name.chars().filter(|c| c.is_ascii_hexdigit()).count() >= 8
+            && name.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
 }
 
 fn fit_to_columns(text: &str, width: usize) -> String {
@@ -543,23 +561,28 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     let snapshot = stabilize_compact_default_tab_label(&snapshot);
     // The status row races through three paints: chip only, chip plus the
     // long shortcut labels, then the same row with the wider published
-    // generation (which compresses those labels). The pane contents are the
-    // assertion; the row itself is not stable across runners.
+    // generation (which compresses those labels), or the compact `g<sha>`
+    // chip when full mode labels shed the semver prefix. The pane contents
+    // are the assertion; the row itself is not stable across runners.
+    let compact_generation_chip =
+        Regex::new(r"(?:^|\s)g[0-9a-f]{7,12}(?:\.dirty)?(?:\s+[?!])?$").unwrap();
     let ends_with_newline = snapshot.ends_with('\n');
     let mut snapshot = snapshot
         .lines()
         .map(|line| {
             let trimmed = line.trim();
-            let chip =
-                trimmed.contains("GEN ?") || trimmed.contains("GEN !") || trimmed.contains("+gSHA");
-            let mode_row = (line.contains("LOCK") || line.contains("PANE") || line.contains("TAB"))
-                && line.contains(" !");
+            let has_pane_border =
+                trimmed.contains('│') || trimmed.contains('┌') || trimmed.contains('└');
+            let chip = trimmed.contains("GEN ?")
+                || trimmed.contains("GEN !")
+                || trimmed.contains("+gSHA")
+                || (!has_pane_border && compact_generation_chip.is_match(trimmed));
+            let mode_row = !has_pane_border
+                && (line.contains("LOCK") || line.contains("PANE") || line.contains("TAB"))
+                && (line.contains(" !") || line.contains(" ?"));
             // Locked mode sometimes paints only the session identity, with
             // no shortcut row and no generation chip yet.
-            let bare_identity = trimmed.ends_with(" !")
-                && !trimmed.contains('│')
-                && !trimmed.contains('┌')
-                && !trimmed.contains('└');
+            let bare_identity = trimmed.ends_with(" !") && !has_pane_border;
             if chip || mode_row || bare_identity {
                 "STATUS"
             } else {
@@ -592,33 +615,29 @@ fn resurrected_session_ready(remote_terminal: &RemoteTerminal) -> bool {
         && floating_panes_keybinds_resolved(&remote_terminal.current_snapshot())
 }
 
-/// Compact-bar current-input-mode slot. Watcher final visual is pane contents
-/// plus already-asserted read-only steps; after the controlling client
-/// detaches and reattaches this slot races between locked and normal.
-const WATCHER_LOCKED_MODE_SLOT: &str = "⎮  ⚿ L   ◉";
-const WATCHER_NORMAL_MODE_SLOT: &str = "⎮  ▷ N   ◉";
+fn normalize_client_mode_badge(snapshot: String, badge_pattern: &str) -> String {
+    // Match only the first badge in the compact-bar header. Identical text
+    // in the terminal below belongs to the pane under test.
+    let (header, pane_content) = snapshot.split_at(snapshot.find('\n').unwrap_or(snapshot.len()));
+    let badge = Regex::new(badge_pattern).unwrap();
+    let header = badge.replace(header, "⎮  ▷ N   ◉");
+    format!("{header}{pane_content}")
+}
 
 fn normalize_watcher_current_input_mode(snapshot: String) -> String {
-    let header_end = snapshot.find('\n').unwrap_or(snapshot.len());
-    let (header, pane_content) = snapshot.split_at(header_end);
-    let header = header.replace(WATCHER_NORMAL_MODE_SLOT, WATCHER_LOCKED_MODE_SLOT);
-    format!("{header}{pane_content}")
+    // After detach/reattach only LOCKED and NORMAL are interchangeable.
+    normalize_client_mode_badge(snapshot, "⎮  ⚿ L   ◉")
 }
 
 fn normalize_mirrored_guide_content(snapshot: String) -> String {
     let guide_progress = Regex::new(r" \d+/\d+ ").unwrap();
-    // Mode is client-local: the client that issued the split can still paint
-    // PANE while its passive mirror paints NORMAL. The test owns shared pane
-    // geometry, not each client's transient input mode, so normalize the badge.
-    let client_mode_badge = Regex::new(r"⎮  . [A-Z]   ◉").unwrap();
     let snapshot = guide_progress
         .replace_all(&snapshot, |captures: &regex::Captures| {
             "─".repeat(captures[0].chars().count())
         })
         .to_string();
-    let snapshot = client_mode_badge
-        .replace_all(&snapshot, "⎮  ▷ N   ◉")
-        .to_string();
+    // Mirrored clients can also paint PANE while their peer paints NORMAL.
+    let snapshot = normalize_client_mode_badge(snapshot, r"⎮  . [A-Z]   ◉");
     snapshot
         .split('\n')
         .enumerate()
@@ -744,6 +763,49 @@ SESSIONS 1 · E2e Test│pane
         account_for_races_in_snapshot(with_workspace.to_owned()),
         account_for_races_in_snapshot(without_workspace.to_owned())
     );
+
+    // The rail prints `vc-frame ls` names. The same optional row is then blank
+    // (empty identity) or a generated UUID, and the current session is `e2e-test`.
+    let with_raw_name = "\
+SESSIONS 2 · e2e-test│pane
+01 ○                │
+02 ◉ e2e-test       │BODY
+   ◉ Launchpad      │
++ Open              │
+                    │
+";
+    let with_uuid = "\
+SESSIONS 2 · e2e-test│pane
+01 ○ 50042b41-2eda-4│
+02 ◉ e2e-test       │BODY
+   ◉ Launchpad      │
++ Open              │
+                    │
+";
+    let without_raw_name = "\
+SESSIONS 1 · e2e-test│pane
+01 ◉ e2e-test       │
+   ◉ Launchpad      │BODY
++ Open              │
+                    │
+                    │
+";
+    assert_eq!(
+        account_for_races_in_snapshot(with_raw_name.to_owned()),
+        account_for_races_in_snapshot(without_raw_name.to_owned())
+    );
+    assert_eq!(
+        account_for_races_in_snapshot(with_uuid.to_owned()),
+        account_for_races_in_snapshot(without_raw_name.to_owned())
+    );
+    // A real second session keeps its name and its ordinal.
+    let named_peer = "\
+SESSIONS 2 · e2e-test│pane
+01 ○ other-session  │
+02 ◉ e2e-test       │BODY
+";
+    assert!(account_for_races_in_snapshot(named_peer.to_owned()).contains("01 ○ other-session"));
+    assert!(account_for_races_in_snapshot(named_peer.to_owned()).contains("SESSIONS 2"));
 }
 
 #[test]
@@ -796,6 +858,32 @@ fn snapshot_normalization_keeps_generation_semver_and_drops_build_sha() {
 }
 
 #[test]
+fn snapshot_normalization_collapses_compact_short_sha_status_rows() {
+    for row in [
+        " ⌃g  LOCK  ⌃p  PANE  ⌃t  TAB  ⌃n  RESIZE  ⌃h  MOVE  ⌃s  SEARCH  ⌃o  SESSION     ...  g8f34893c ?",
+        " ⌃ +g LOCK p PANE t TAB n RESIZE h MOVE s SEARCH o SESSION                          g8f34893c ? ",
+        " F1  LOCK  F2  PANE  F3  TAB  F4  RESIZE  F5  MOVE  F6  SEARCH  ⌥F7  SESSION  ⌃F8  QUIT     g8f34893c ?",
+        " ⌃g  LOCK  ⌃p  PANE  ⌃t  TAB                                                                      g8f34893c !",
+        " ⌃g  LOCK  ⌃p  PANE  ⌃t  TAB                                                                      g8f34893c",
+        "g8f34893c.dirty ?",
+    ] {
+        assert_eq!(
+            account_for_races_in_snapshot(row.to_owned()),
+            "STATUS",
+            "expected compact status bar row to collapse: {row:?}"
+        );
+    }
+
+    for pane_line in ["│ echo LOCK ? │", "│ echo g8f34893c ? │"] {
+        assert_eq!(
+            account_for_races_in_snapshot(pane_line.to_owned()),
+            pane_line,
+            "pane content must not be treated as STATUS: {pane_line:?}"
+        );
+    }
+}
+
+#[test]
 fn mirrored_snapshot_normalization_ignores_dynamic_guide_state() {
     let snapshot = [
         "top bar",
@@ -824,8 +912,8 @@ fn mirrored_snapshot_normalization_ignores_client_local_mode() {
     let normal = "𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. ⎮  ▷ N   ◉ Start here";
     let pane = "𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. ⎮  ◫ P   ◉ Start here";
     assert_eq!(
-        normalize_mirrored_guide_content(normal.to_owned()),
-        normalize_mirrored_guide_content(pane.to_owned())
+        normalize_mirrored_guide_content(format!("{pane}\n{pane}")),
+        format!("{normal}\n{pane}")
     );
 }
 
@@ -849,17 +937,17 @@ fn watcher_final_snapshot_normalizes_only_normal_and_locked_mode() {
     let pane = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ◫ P   ◉ Launchpad [ ] x +2 + Tab        Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa ";
     assert_eq!(
         normalize_watcher_current_input_mode(normal.to_owned()),
-        locked
+        normal
     );
     assert_eq!(
         normalize_watcher_current_input_mode(locked.to_owned()),
-        locked
+        normal
     );
     assert_eq!(normalize_watcher_current_input_mode(pane.to_owned()), pane);
-    let header_and_pane = format!("{normal}\n{normal}");
+    let header_and_pane = format!("{locked}\n{locked}");
     assert_eq!(
         normalize_watcher_current_input_mode(header_and_pane),
-        format!("{locked}\n{normal}")
+        format!("{normal}\n{locked}")
     );
 }
 
@@ -2068,18 +2156,26 @@ pub fn status_bar_loads_custom_keybindings() {
         RemoteRunner::kill_running_sessions(fake_win_size);
         let mut runner = RemoteRunner::new_with_config(fake_win_size, config_file_name);
         runner.run_all_steps();
-        let last_snapshot = runner.take_snapshot_after(Step {
-            name: "Wait for app to load",
-            instruction: |remote_terminal: RemoteTerminal| -> bool {
-                let mut step_is_complete = false;
-                if remote_terminal.cursor_position_is(3, 2)
-                    && remote_terminal.snapshot_contains("LOCK")
-                {
-                    step_is_complete = true;
-                }
-                step_is_complete
+        // The rail's session list arrives after the pane. A 500ms wait
+        // snapshots that list while the current row is still an empty
+        // session and the e2e session has no tabs yet.
+        let last_snapshot = runner.take_snapshot_after_with_retries(
+            Step {
+                name: "Wait for app to load",
+                instruction: |remote_terminal: RemoteTerminal| -> bool {
+                    let mut step_is_complete = false;
+                    if remote_terminal.cursor_position_is(3, 2)
+                        && remote_terminal.snapshot_contains("LOCK")
+                        && remote_terminal.snapshot_contains("01 ◉ e2e-test")
+                        && remote_terminal.snapshot_contains("◉ Launchpad")
+                    {
+                        step_is_complete = true;
+                    }
+                    step_is_complete
+                },
             },
-        });
+            100,
+        );
         if runner.test_timed_out && test_attempts > 0 {
             test_attempts -= 1;
             continue;
@@ -3752,15 +3848,21 @@ pub fn use_custom_layout_with_relative_path() {
         RemoteRunner::kill_running_sessions(fake_win_size);
         let mut runner = RemoteRunner::new_with_config_dir(fake_win_size, config_dir_name);
         runner.run_all_steps();
-        let last_snapshot = runner.take_snapshot_after(Step {
-            name: "Wait for app to start",
-            instruction: |remote_terminal: RemoteTerminal| -> bool {
-                let lines = remote_terminal.lines();
-                lines.len() > 2
-                    && lines[0].trim().starts_with("Ctrl +")
-                    && lines[1].trim().starts_with("Tip:")
+        // The classic status bar paints two blank rows before `Ctrl +` / `Tip:`.
+        // Five retries (500ms) expire on those blanks, and the assertion then
+        // compares them to the normalized `STATUS` line.
+        let last_snapshot = runner.take_snapshot_after_with_retries(
+            Step {
+                name: "Wait for app to start",
+                instruction: |remote_terminal: RemoteTerminal| -> bool {
+                    let lines = remote_terminal.lines();
+                    lines.len() > 2
+                        && lines[0].trim().starts_with("Ctrl +")
+                        && lines[1].trim().starts_with("Tip:")
+                },
             },
-        });
+            100,
+        );
         if runner.test_timed_out && test_attempts > 0 {
             test_attempts -= 1;
             continue;

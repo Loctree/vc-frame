@@ -768,6 +768,175 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_fleet_dashboard_requires_authentication_and_serves_status() {
+        let _ = delete_db();
+
+        let test_token_name = "test_token_fleet_dashboard";
+        let (auth_token, _) =
+            create_token(Some(test_token_name.to_string()), true).expect("create read-only token");
+
+        let session_manager = Arc::new(MockSessionManager::new());
+        let client_os_api_factory = Arc::new(MockClientOsApiFactory::new());
+
+        let config = Config::default();
+        let options = Options::default();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+
+        let temp_config_path = std::env::temp_dir().join("test_config.kdl");
+        let server_handle = tokio::spawn(async move {
+            serve_web_client(
+                config,
+                options,
+                Some(temp_config_path),
+                listener,
+                None,
+                Some(session_manager),
+                Some(client_os_api_factory),
+                addr.ip(),
+                port,
+            )
+            .await;
+        });
+
+        wait_for_server(port, Duration::from_secs(5))
+            .await
+            .expect("Server failed to start");
+
+        // 1. Unauthenticated /api/fleet/status must return 401
+        let status_url = format!("http://127.0.0.1:{}/api/fleet/status", port);
+        let unauth_api = timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking({
+                let status_url = status_url.clone();
+                move || isahc::get(&status_url)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(unauth_api.status(), 401);
+
+        // 2. Unauthenticated /fleet must return 401 login gate HTML
+        let fleet_url = format!("http://127.0.0.1:{}/fleet", port);
+        let mut unauth_page = timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking({
+                let fleet_url = fleet_url.clone();
+                move || isahc::get(&fleet_url)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(unauth_page.status(), 401);
+        let unauth_html = unauth_page.text().unwrap();
+        assert!(unauth_html.contains("data-authenticated=\"false\""));
+
+        // 3. Static /assets/fleet.js is served under strict self CSP
+        let asset_url = format!("http://127.0.0.1:{}/assets/fleet.js", port);
+        let asset_resp = timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || isahc::get(&asset_url)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(asset_resp.status(), 200);
+
+        // 4. Authenticate via /command/login and verify 200 on both /fleet and /api/fleet/status
+        let login_url = format!("http://127.0.0.1:{}/command/login", port);
+        let login_payload = serde_json::json!({
+            "auth_token": auth_token,
+            "remember_me": false,
+        });
+        let login_resp = timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                isahc::Request::post(&login_url)
+                    .header("Content-Type", "application/json")
+                    .body(login_payload.to_string())
+                    .unwrap()
+                    .send()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(login_resp.status().is_success());
+        let cookie_val = login_resp
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let session_token = cookie_val
+            .split(';')
+            .next()
+            .and_then(|p| p.split('=').nth(1))
+            .unwrap()
+            .to_string();
+
+        let mut authed_page = timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking({
+                let fleet_url = fleet_url.clone();
+                let session_token = session_token.clone();
+                move || {
+                    isahc::Request::get(&fleet_url)
+                        .header("Cookie", format!("session_token={}", session_token))
+                        .body(())
+                        .unwrap()
+                        .send()
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(authed_page.status(), 200);
+        let authed_html = authed_page.text().unwrap();
+        assert!(authed_html.contains("data-authenticated=\"true\""));
+        assert!(authed_html.contains("data-read-only=\"true\""));
+
+        let mut authed_api = timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                isahc::Request::get(&status_url)
+                    .header("Cookie", format!("session_token={}", session_token))
+                    .body(())
+                    .unwrap()
+                    .send()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(authed_api.status(), 200);
+        let status_json: serde_json::Value =
+            serde_json::from_str(&authed_api.text().unwrap()).unwrap();
+        assert_eq!(status_json["schema"], "vc.frame.web-fleet-status.v1");
+        assert_eq!(status_json["read_only"], true);
+        assert!(status_json["vc_frame"]["totals"].is_object());
+        assert!(status_json["x9bus"]["channels"].is_array());
+        assert!(status_json["control_plane"].is_object());
+        assert!(status_json["centrala"].is_object());
+
+        server_handle.abort();
+        revoke_token(test_token_name).expect("revoke token");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_invalid_session_token() {
         let _ = delete_db();
 

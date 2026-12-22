@@ -171,12 +171,13 @@ impl TryFrom<&CliArgs> for Config {
     fn try_from(opts: &CliArgs) -> ConfigResult {
         if let Some(ref path) = opts.config {
             let default_config = Config::from_default_assets()?;
-            return Config::from_path(path, Some(default_config));
+            return finish_load(Config::from_path(path, Some(default_config))?, opts);
         }
 
         if let Some(Command::Setup(ref setup)) = opts.command
             && setup.clean
         {
+            // `--setup --clean` is the shipped defaults only.
             return Config::from_default_assets();
         }
 
@@ -185,17 +186,30 @@ impl TryFrom<&CliArgs> for Config {
             .clone()
             .or_else(home::find_default_config_dir);
 
-        if let Some(ref config) = config_dir {
+        let loaded = if let Some(ref config) = config_dir {
             let path = config.join(DEFAULT_CONFIG_FILE_NAME);
             if path.exists() {
                 let default_config = Config::from_default_assets()?;
-                Config::from_path(&path, Some(default_config))
+                Config::from_path(&path, Some(default_config))?
             } else {
-                Config::from_default_assets()
+                Config::from_default_assets()?
             }
         } else {
-            Config::from_default_assets()
-        }
+            Config::from_default_assets()?
+        };
+        finish_load(loaded, opts)
+    }
+}
+
+fn finish_load(config: Config, opts: &CliArgs) -> ConfigResult {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        super::user_prefs::apply_to_config(config, opts)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = opts;
+        Ok(config)
     }
 }
 

@@ -17,8 +17,8 @@ The clinic has two roles and they never blur:
   layout_dir), compares that **session-effective** contract against the one
   shipped in the assets, and reports. It never writes a byte. Config-only
   green is forbidden: a layout can inject keybinds after the config parse.
-- **`vc-frame repair key-bindings` — the therapist.** Writes exactly one
-  file, the user config, and only after a timestamped backup.
+- **`vc-frame repair key-bindings` — the therapist.** Saves a timestamped
+  backup before updating the user config.
 
 Not to be confused with `make doctor`, which checks the *build* environment
 (cargo, wasm target, protoc). This clinic looks at the *runtime* config of an
@@ -62,7 +62,7 @@ exit 2
 
 $ vc-frame repair key-bindings --dry-run   # plan only, writes nothing
 $ vc-frame repair key-bindings
-backup:  config.kdl → config.kdl.bak-20260730-0821
+backup:  config.kdl → config.kdl.bak-20260730-082100
 removed: keybinds block (clear-defaults=true), guard comment left in place
 kept for you to re-apply as targeted overrides, if you still want them:
     Ctrl q → Quit ·  Alt f → ScrollToBottom ·  …
@@ -113,8 +113,10 @@ to spot by eye. `doctor` reports either.
 
 ## What `repair key-bindings` actually does
 
-1. **Backup, always** — `config.kdl` → `config.kdl.bak-<YYYYMMDD-HHMMSS>`,
-   before any decision. No flag disables this.
+1. **Backup before writing** — every repair that changes `config.kdl` first
+   saves a copy as `config.kdl.bak-<YYYYMMDD-HHMMSS>`. Repair keeps the latest
+   backup and automatically prunes older timestamped backups in the same
+   directory on a best-effort basis.
 2. **Block with `clear-defaults=true`** — removed *whole*. A partial cure is
    worse than none here: whatever stays keeps shadowing. In its place goes a
    guard comment saying why the block is intentionally absent and pointing at

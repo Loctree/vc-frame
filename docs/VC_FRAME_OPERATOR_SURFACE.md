@@ -101,14 +101,13 @@ Long titles use an explicit ellipsis; expanded details wrap within the pane.
 Quick cmd sits below the upper content region. Panels uses a narrow right-edge
 drawer (24% of display columns) at full content height, including after resize. These placements are not a general occlusion solver for
 arbitrarily positioned user panes. VOC's internal dialogs and empty-workspace
-onboarding are owned by the sibling Vibecrafted dashboard.
+onboarding are owned by the sibling Vibecrafted dashboard. Standalone CLI
+first-run onboarding is `vc-frame onboard` / `vc-frame onboard --web`.
 
-The diodes live in the resting mode only (LOCK when the base mode is locked,
-NORMAL otherwise) — action modes hand every column to the shortcut hints and
-keep just the swap-layout chip as arrangement context. On a narrow bar the
-segment degrades block by block (DISK, then MEM, then CPU, then the swap
-chip, then HEALTH; the fleet pulse goes last) instead of vanishing whole,
-and a two-cell seam always separates hints from statuses.
+The status bar shows resource usage in both Normal and Locked modes. Action
+modes reserve half the row for shortcuts. As space narrows the bar drops the
+center label, then CPU and memory before free disk space. The health verdict
+still uses the full sample. A two-cell gap separates shortcuts from status.
 
 `LIVE` has a bounded background-cost contract. The server derives the count
 once from the session snapshot it already owns and sends a small scalar message
@@ -135,6 +134,29 @@ The lifecycle recognizer covers the canonical `vc-frame:status-bar`, the legacy
 resolve to that built-in plugin. An unrelated `file:` or remote plugin is not
 treated as the built-in status bar merely because its filename looks similar;
 custom replacements must implement and wire their own sampling lifecycle.
+
+## CLI first-run onboarding
+
+The first interactive `vc-frame` launch in a config directory that has no
+completed operator onboarding offers a four-step wizard before the workspace:
+
+1. What this is
+2. How it works
+3. User preference configurator
+4. Quick start
+
+`vc-frame onboard` runs the same wizard in the terminal. `vc-frame onboard --web`
+opens a loopback HTTP form on an ephemeral port (`127.0.0.1` only). Both write
+`config.toml` in the resolved config directory and apply the same five session
+options (`theme`, `mouse_mode`, `pane_frames`, `copy_on_select`,
+`simplified_ui`). Finish explains the next step and does it: the first-run path
+starts the workspace; the explicit command and the web form exit after the
+response is sent. Cancel writes nothing. Re-run `vc-frame onboard` to change
+the preferences. The first-run offer is only on a bare interactive CLI: piped
+input, JSON, `--server`, `--session`, `--layout`, explicit `--config` /
+`--config-dir`, attach, nested-session, guest-workspace, and other commands
+skip the offer. A `config.toml` that holds only unrelated keys does not overlay
+KDL session options. Custom theme names are kept as written.
 
 ## Session Socket Ownership
 

@@ -1,5 +1,6 @@
 mod clinic;
 mod commands;
+mod onboard;
 mod project_prepare;
 mod run_triage_cli;
 #[cfg(test)]
@@ -92,6 +93,9 @@ fn main() {
     }
     if let Some(Command::Repair(repair_cli)) = &opts.command {
         std::process::exit(clinic::repair(&opts, repair_cli));
+    }
+    if let Some(Command::Onboard(onboard_cli)) = &opts.command {
+        std::process::exit(onboard::run_command(&opts, onboard_cli));
     }
     if let Some(Command::Action(cli_action)) = &opts.command
         && let zellij_utils::cli::CliAction::DoctorRoutes { json } = cli_action.as_ref()
@@ -572,6 +576,6 @@ fn main() {
             }
         }
     } else {
-        commands::start_client(opts);
+        onboard::start_client_after_onboard(opts);
     }
 }

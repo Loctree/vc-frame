@@ -37,6 +37,7 @@ def main():
     parser.add_argument('--detached-start', action='store_true')
     parser.add_argument('--cmd-n-default', action='store_true')
     parser.add_argument('--route-diagnostics', action='store_true')
+    parser.add_argument('--initial-mode', choices=('normal', 'locked'), default='locked')
     parser.add_argument('--columns', type=int, default=180)
     parser.add_argument('--rows', type=int, default=45)
     parser.add_argument('--initial-columns', type=int,
@@ -92,7 +93,7 @@ signal.pause()
         'plugins { compact-bar location="zellij:compact-bar"; '
         'status-bar location="zellij:status-bar"; '
         'session-manager location="zellij:session-manager"; }\n')
-    for key, value in (('default_shell', '"/bin/sh"'), ('default_mode', '"locked"'),
+    for key, value in (('default_shell', '"/bin/sh"'), ('default_mode', f'"{args.initial_mode}"'),
                        ('show_startup_tips', 'false'), ('show_release_notes', 'false'),
                        ('session_serialization', 'false'), ('auto_lock_after_seconds', '0')):
         config = re.sub(r'^\s*' + key + r'\s+[^\n]+', '', config, flags=re.MULTILINE)

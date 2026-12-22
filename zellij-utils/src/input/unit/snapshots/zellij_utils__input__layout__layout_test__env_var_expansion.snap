@@ -164,10 +164,10 @@ Layout {
                         split_size: None,
                         run: Some(
                             EditFile(
-                                "/home/aram/backup/file.rs",
+                                "/workspace/tester/backup/file.rs",
                                 None,
                                 Some(
-                                    "/home/aram/backup",
+                                    "/workspace/tester/backup",
                                 ),
                             ),
                         ),
@@ -191,7 +191,7 @@ Layout {
                         run: Some(
                             Command(
                                 RunCommand {
-                                    command: "/home/aram/backup/executable",
+                                    command: "/workspace/tester/backup/executable",
                                     args: [],
                                     cwd: Some(
                                         "/abs/path",
@@ -222,7 +222,7 @@ Layout {
                         split_size: None,
                         run: Some(
                             EditFile(
-                                "/home/aram/backup/foo.txt",
+                                "/workspace/tester/backup/foo.txt",
                                 None,
                                 Some(
                                     "/abs/path",
@@ -423,10 +423,10 @@ Layout {
                         split_size: None,
                         run: Some(
                             EditFile(
-                                "/home/aram/backup/file.rs",
+                                "/workspace/tester/backup/file.rs",
                                 None,
                                 Some(
-                                    "/home/aram/backup",
+                                    "/workspace/tester/backup",
                                 ),
                             ),
                         ),
@@ -450,7 +450,7 @@ Layout {
                         run: Some(
                             Command(
                                 RunCommand {
-                                    command: "/home/aram/backup/executable",
+                                    command: "/workspace/tester/backup/executable",
                                     args: [],
                                     cwd: Some(
                                         "/abs/path",
@@ -481,7 +481,7 @@ Layout {
                         split_size: None,
                         run: Some(
                             EditFile(
-                                "/home/aram/backup/foo.txt",
+                                "/workspace/tester/backup/foo.txt",
                                 None,
                                 Some(
                                     "/abs/path",

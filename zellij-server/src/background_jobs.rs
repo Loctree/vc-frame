@@ -53,6 +53,7 @@ pub enum BackgroundJob {
     ReportSessionInfo(String, SessionInfo, bool),    // String - session name, resurrection intent
     ReportPluginList(BTreeMap<PluginId, RunPlugin>), // String - session name
     ReportLayoutInfo(SessionLayoutSnapshot),
+    ReportTabDisplayLabel(usize, String, Option<String>),
     ReadAllSessionInfosOnMachine,
     RunCommand(
         PluginId,
@@ -74,6 +75,7 @@ pub enum BackgroundJob {
     ),
     HighlightPanesWithMessage(Vec<PaneId>, String),
     RenderToClients,
+    RenderToClientsAt(Instant),
     QueryZellijWebServerStatus,
     ClearHelpText {
         client_id: ClientId,
@@ -170,8 +172,11 @@ impl From<&BackgroundJob> for BackgroundJobContext {
             BackgroundJob::ReadAllSessionInfosOnMachine => BackgroundJobContext::ListWebSessions,
             BackgroundJob::RunCommand(..) => BackgroundJobContext::RunCommand,
             BackgroundJob::WebRequest(..) => BackgroundJobContext::WebRequest,
+            BackgroundJob::ReportTabDisplayLabel(..) => BackgroundJobContext::ReportTabDisplayLabel,
             BackgroundJob::ReportPluginList(..) => BackgroundJobContext::ReportPluginList,
-            BackgroundJob::RenderToClients => BackgroundJobContext::ReportPluginList,
+            BackgroundJob::RenderToClients | BackgroundJob::RenderToClientsAt(_) => {
+                BackgroundJobContext::ReportPluginList
+            },
             BackgroundJob::HighlightPanesWithMessage(..) => {
                 BackgroundJobContext::HighlightPanesWithMessage
             },
@@ -237,7 +242,10 @@ pub(crate) fn background_jobs_main(
     let last_serialization_time = Arc::new(Mutex::new(Instant::now()));
     let serialization_interval = serialization_interval.map(|s| s * 1000); // convert to
     // milliseconds
+    type ScheduledRenderDeadline = (Mutex<(Option<Instant>, bool)>, tokio::sync::Notify);
     let last_render_request: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let scheduled_render_deadline: Arc<ScheduledRenderDeadline> =
+        Arc::new((Mutex::new((None, false)), tokio::sync::Notify::new()));
     let pending_help_text_clear: Arc<Mutex<HashMap<ClientId, Instant>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut flashing_pane_bells: HashMap<PaneId, Arc<AtomicBool>> = HashMap::new();
@@ -314,10 +322,33 @@ pub(crate) fn background_jobs_main(
                     loading_plugin.store(false, Ordering::SeqCst);
                 }
             },
-            BackgroundJob::ReportSessionInfo(session_name, session_info, is_resurrection) => {
+            BackgroundJob::ReportSessionInfo(session_name, mut session_info, is_resurrection) => {
                 *current_session_name.lock().unwrap() = session_name;
-                *current_session_info.lock().unwrap() = session_info;
+                let mut current = current_session_info.lock().unwrap();
+                // Screen reports the native tab inventory independently of
+                // the producer. Carry over its display label only while the
+                // same tab still has the same underlying name.
+                if current.session_incarnation == session_info.session_incarnation {
+                    for tab in &mut session_info.tabs {
+                        if let Some(previous) = current.tabs.iter().find(|previous| {
+                            previous.tab_id == tab.tab_id && previous.name == tab.name
+                        }) {
+                            tab.display_label.clone_from(&previous.display_label);
+                        }
+                    }
+                }
+                *current = session_info;
                 current_session_is_resurrection.store(is_resurrection, Ordering::SeqCst);
+            },
+            BackgroundJob::ReportTabDisplayLabel(tab_id, base, label) => {
+                let mut current = current_session_info.lock().unwrap();
+                if let Some(tab) = current
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.tab_id == tab_id && (label.is_none() || tab.name == base))
+                {
+                    tab.display_label = label;
+                }
             },
             BackgroundJob::ReportPluginList(plugin_list) => {
                 *current_session_plugin_list.lock().unwrap() = plugin_list;
@@ -437,7 +468,7 @@ pub(crate) fn background_jobs_main(
                                 &session_infos_on_machine,
                                 &ZELLIJ_SESSION_INFO_CACHE_DIR,
                             );
-                            // Vibecrafted Server is the one semantic owner of
+                            // The configured control-plane service is the semantic owner of
                             // run lifecycle. VC Frame reads its configured
                             // public URL and consumes only `active_runs`; local
                             // files, PIDs, sessions, and tabs never substitute
@@ -696,6 +727,60 @@ pub(crate) fn background_jobs_main(
                                 // reset the last_render_request so that the task will be spawned
                                 // again once a new request is received
                                 *last_render_request = None;
+                            }
+                        }
+                    });
+                }
+            },
+            BackgroundJob::RenderToClientsAt(deadline) => {
+                let (should_spawn, should_wake) = {
+                    let mut state = scheduled_render_deadline.0.lock().unwrap();
+                    let replaced_with_earlier = state.0.is_none_or(|pending| deadline < pending);
+                    if replaced_with_earlier {
+                        state.0 = Some(deadline);
+                    }
+                    if !state.1 {
+                        state.1 = true;
+                        (true, false)
+                    } else {
+                        (false, replaced_with_earlier)
+                    }
+                };
+                if should_wake {
+                    scheduled_render_deadline.1.notify_one();
+                }
+                if should_spawn {
+                    runtime.spawn({
+                        let senders = bus.senders.clone();
+                        let scheduled_render_deadline = scheduled_render_deadline.clone();
+                        async move {
+                            loop {
+                                let wait_until = {
+                                    let mut state = scheduled_render_deadline.0.lock().unwrap();
+                                    match state.0 {
+                                        None => {
+                                            state.1 = false;
+                                            break;
+                                        },
+                                        Some(target) if Instant::now() >= target => {
+                                            state.0 = None;
+                                            None
+                                        },
+                                        Some(target) => Some(target),
+                                    }
+                                };
+                                match wait_until {
+                                    None => {
+                                        let _ = senders
+                                            .send_to_screen(ScreenInstruction::RenderToClients);
+                                    },
+                                    Some(target) => {
+                                        tokio::select! {
+                                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(target)) => {},
+                                            _ = scheduled_render_deadline.1.notified() => {},
+                                        }
+                                    },
+                                }
                             }
                         }
                     });
