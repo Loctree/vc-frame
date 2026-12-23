@@ -16,7 +16,8 @@ SYNTHETIC = ipaddress.IPv4Network("100.64.0.0/24")
 ADDRESS = re.compile(r"(?<!\d)100(?:\.[0-9]{1,3}){3}(?!\d)")
 ACCOUNT = re.compile(r"/Users/([\w.-]+)")
 PLACEHOLDERS = {"me", "op", "tester", "user"}
-VOLUME = re.compile(r"/Volumes/(?:vc-workspace|DragonTimeMachine)(?![\w.-])")
+VOLUME = re.compile(r"/Volumes/([\w.-]+)")
+VOLUME_PLACEHOLDERS = {"Workspace", "w"}
 
 
 def upstream_fixture(path: pathlib.Path) -> bool:
@@ -44,7 +45,9 @@ def check_contents(name: str, data: bytes) -> list[str]:
     for number, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
         if private_address(line):
             errors.append(f"{name}:{number}: private CGNAT address")
-        if VOLUME.search(line) or any(user not in PLACEHOLDERS for user in ACCOUNT.findall(line)):
+        if any(volume not in VOLUME_PLACEHOLDERS for volume in VOLUME.findall(line)) or any(
+            user not in PLACEHOLDERS for user in ACCOUNT.findall(line)
+        ):
             errors.append(f"{name}:{number}: private local path")
     return errors
 

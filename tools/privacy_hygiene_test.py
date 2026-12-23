@@ -43,12 +43,15 @@ class PrivacyHygieneTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        if expected:
+            self.assertEqual(result.stdout, "")
         return result.stderr
 
     def test_synthetic_examples_and_upstream_fixtures_pass(self) -> None:
         self.track("examples.txt", (
             b"http://100.64.0.10:3025 100.64.0.255 100.63.255.255 100.128.0.0\n"
             b"/Users/tester/src /Users/me /Users/op=local C:/Users/user\n"
+            b"/Volumes/Workspace/project /Volumes/w/project\n"
         ))
         for name in (
             "src/tests/fixtures/sample",
@@ -70,13 +73,14 @@ class PrivacyHygieneTests(unittest.TestCase):
         name = "tools/snapshots/example"
         self.track(name, (
             b"/Users/tester /Users/" b"tester-private/src\n"
-            b"/Volumes/" b"vc-workspace/project\n"
-            b"/Volumes/" b"DragonTimeMachine\n"
+            b"/Volumes/Workspace/project /Volumes/" b"Workspace-private.1/project\n"
+            b"/Volumes/" b"BackupDrive\n"
         ))
         errors = self.scan(1)
         for number in (1, 2, 3):
             self.assertIn(f"{name}:{number}: private local path", errors)
-        self.assertNotIn("tester-private", errors)
+        for value in ("tester-private", "Workspace-private.1", "BackupDrive"):
+            self.assertNotIn(value, errors)
 
     def test_tracked_bytecode_fails_even_with_binary_content(self) -> None:
         for suffix in ("pyc", "pyo"):
