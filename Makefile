@@ -16,7 +16,7 @@
 
 .PHONY: all build plugins plugins-assets plugins-parity plugins-parity-double \
         plugins-parity-self-test chrome-contract binary release-binary install run test test-server test-utils \
-        test-client test-no-web check clippy precheck semgrep fmt clean doctor \
+        test-client test-no-web check privacy-check clippy precheck semgrep fmt clean doctor \
         doctor-quiet doctor-install-quiet help release-guard \
         release-guard-self-test package install-test release-contract-test \
         triage-runtime-e2e-static triage-runtime-e2e \
@@ -184,8 +184,13 @@ test-no-web:
 # Quality gates
 # ──────────────────────────────────────────────────────────
 
+## Check tracked files and exercise the privacy rules in isolated Git repositories
+privacy-check:
+	@$(PYTHON) tools/check_privacy_hygiene.py
+	@$(PYTHON) tools/privacy_hygiene_test.py
+
 ## Quick typecheck (builds bundled WASM plugins first)
-check: plugins
+check: privacy-check plugins
 	$(CARGO) check --workspace
 
 ## Clippy: zero warnings, no gate-level allowances; builds bundled WASM plugins first
@@ -202,7 +207,7 @@ fmt-check:
 
 ## Full pre-push gate: format → plugin build → clippy → typecheck
 ## This is what CI runs. If this passes locally, CI will pass.
-precheck: chrome-contract
+precheck: privacy-check chrome-contract
 	@echo "╔══════════════════════════════════════╗"
 	@echo "║  vc-frame precheck                   ║"
 	@echo "╚══════════════════════════════════════╝"
@@ -482,7 +487,8 @@ help:
 	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "clippy" "Clippy only"
 	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "fmt" "Format code"
 	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "fmt-check" "Check formatting without modifying files"
-	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "check" "Quick workspace typecheck"
+	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "check" "Privacy check + quick workspace typecheck"
+	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "privacy-check" "Scan tracked files for private host details and bytecode"
 	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "triage-runtime-e2e-static" "Harness syntax + unit contract tests"
 	@printf "    $(C_GREEN)%-16s$(C_RESET) %s\n" "triage-runtime-e2e" "Isolated triage process-boundary regression"
 	@printf "\n  $(C_YELLOW)VERSION / RELEASE$(C_RESET)\n"
