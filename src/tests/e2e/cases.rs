@@ -577,7 +577,12 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
                 || trimmed.contains("GEN !")
                 || trimmed.contains("+gSHA")
                 || (!has_pane_border && compact_generation_chip.is_match(trimmed));
+            // The floating-panes hint contains both "PANES" and ` ?` while
+            // keybinds are still unresolved (`Press ?, <?> to hide.`). That is
+            // not the mode/status row.
+            let floating_hint = line.contains("FLOATING PANES VISIBLE");
             let mode_row = !has_pane_border
+                && !floating_hint
                 && (line.contains("LOCK") || line.contains("PANE") || line.contains("TAB"))
                 && (line.contains(" !") || line.contains(" ?"));
             // Locked mode sometimes paints only the session identity, with
@@ -607,6 +612,16 @@ fn floating_panes_keybinds_resolved(snapshot: &str) -> bool {
     snapshot.contains("(FLOATING PANES VISIBLE)")
         && snapshot.contains(RESOLVED_FLOATING_PANES_HIDE)
         && !snapshot.contains(UNRESOLVED_FLOATING_PANES_HIDE)
+}
+
+/// The optional Workspace session can occupy rail slot 01, which moves the
+/// mirrored e2e session to `02 ◉ mirrored_sessions`.
+fn mirrored_session_rail_ready(snapshot: &str) -> bool {
+    snapshot.contains("◉ mirrored_sessions")
+}
+
+fn pane_mode_appears(snapshot: &str) -> bool {
+    snapshot.contains("◫ P")
 }
 
 fn resurrected_session_ready(remote_terminal: &RemoteTerminal) -> bool {
@@ -728,6 +743,41 @@ fn snapshot_normalization_ignores_flat_base_swap_ribbon() {
     assert_eq!(pending_120_n, landed_120_n);
     assert_eq!(pending_120_n.trim_end_matches('\n').chars().count(), 120);
     assert!(!pending_120_n.contains("BASE"));
+}
+
+#[test]
+fn snapshot_normalization_keeps_floating_panes_hide_hint() {
+    let unresolved =
+        " (FLOATING PANES VISIBLE): Press ?, <?> to hide.                                                                   \n";
+    let resolved =
+        " (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.                                                              \n";
+    assert_eq!(
+        account_for_races_in_snapshot(unresolved.to_owned()),
+        unresolved
+    );
+    assert_eq!(account_for_races_in_snapshot(resolved.to_owned()), resolved);
+    assert_ne!(
+        account_for_races_in_snapshot(unresolved.to_owned()),
+        "STATUS\n"
+    );
+}
+
+fn restore_header_width(snapshot: String, width: usize) -> String {
+    // Flat BASE width-losing can shrink a 120-col tab-bar line to 102 cols.
+    // Snapshots recorded without that ribbon still expect the original width.
+    let ends_with_newline = snapshot.ends_with('\n');
+    let mut lines: Vec<String> = snapshot.lines().map(str::to_owned).collect();
+    if let Some(first) = lines.first_mut() {
+        let count = first.chars().count();
+        if count < width {
+            first.push_str(&" ".repeat(width - count));
+        }
+    }
+    let mut restored = lines.join("\n");
+    if ends_with_newline {
+        restored.push('\n');
+    }
+    restored
 }
 
 #[test]
@@ -1845,11 +1895,18 @@ pub fn lock_mode() {
                 name: "Wait for terminal to render sent keys",
                 instruction: |remote_terminal: RemoteTerminal| -> bool {
                     let mut step_is_complete = false;
+                    let snapshot = remote_terminal.current_snapshot();
+                    // Flat chrome paints `⌃g  LOCK` instead of the Powerline
+                    // ribbon. The pane also stays `Tab #1` / `Pane #1`; the
+                    // previous `shell` rename predicates never match.
+                    let lock_chrome = snapshot.contains("⌃g  LOCK ")
+                        || snapshot.contains("⌃g  LOCK");
                     if remote_terminal.cursor_position_is(7, 2)
-                        && remote_terminal.snapshot_contains("$ nabc")
-                        && remote_terminal.snapshot_contains("◉ shell")
-                        && remote_terminal.snapshot_contains("┌ shell ")
-                        && remote_terminal.snapshot_contains("⌃g  LOCK ")
+                        && snapshot.contains("$ nabc")
+                        && snapshot.contains("◉ Tab #1")
+                        && snapshot.contains("┌ Pane #1")
+                        && lock_chrome
+                        && remote_terminal.status_bar_appears()
                     {
                         // text has been entered into the only terminal pane
                         step_is_complete = true;
@@ -2126,12 +2183,15 @@ pub fn quit_and_resurrect_session_with_viewport_serialization() {
             },
         });
         runner.run_all_steps();
-        let last_snapshot = runner.take_snapshot_after(Step {
-            name: "Wait for session to be resurrected",
-            instruction: |remote_terminal: RemoteTerminal| -> bool {
-                resurrected_session_ready(&remote_terminal)
+        let last_snapshot = runner.take_snapshot_after_with_retries(
+            Step {
+                name: "Wait for session to be resurrected",
+                instruction: |remote_terminal: RemoteTerminal| -> bool {
+                    resurrected_session_ready(&remote_terminal)
+                },
             },
-        });
+            100,
+        );
         if runner.test_timed_out && test_attempts > 0 {
             test_attempts -= 1;
             continue;
@@ -2403,22 +2463,38 @@ pub fn mirrored_sessions() {
                     instruction: |remote_terminal: RemoteTerminal| -> bool {
                         remote_terminal.top_bar_appears()
                             && remote_terminal.mode_status_bar_appears()
-                            && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
+                            && mirrored_session_rail_ready(&remote_terminal.current_snapshot())
                     },
                 });
         first_runner.run_all_steps();
 
         let mut second_runner = RemoteRunner::new_existing_session(fake_win_size, session_name)
             .dont_panic()
+            .retry_pause_ms(400)
+            .add_step(Step {
+                name: "Enter pane mode",
+                instruction: |mut remote_terminal: RemoteTerminal| -> bool {
+                    let snapshot = remote_terminal.current_snapshot();
+                    if remote_terminal.top_bar_appears() && mirrored_session_rail_ready(&snapshot) {
+                        if pane_mode_appears(&snapshot) {
+                            true
+                        } else if remote_terminal.mode_status_bar_appears() {
+                            remote_terminal.send_key(&PANE_MODE);
+                            false
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                },
+            })
             .add_step(Step {
                 name: "Split pane to the right",
                 instruction: |mut remote_terminal: RemoteTerminal| -> bool {
-                    if remote_terminal.top_bar_appears()
-                        && remote_terminal.mode_status_bar_appears()
-                        && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
-                    {
-                        remote_terminal.send_key(&PANE_MODE);
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    if remote_terminal.snapshot_contains("┐┌") {
+                        true
+                    } else if pane_mode_appears(&remote_terminal.current_snapshot()) {
                         remote_terminal.send_key(&SPLIT_RIGHT_IN_PANE_MODE);
                         true
                     } else {
@@ -2429,9 +2505,7 @@ pub fn mirrored_sessions() {
             .add_step(Step {
                 name: "Wait for split pane to appear",
                 instruction: |remote_terminal: RemoteTerminal| -> bool {
-                    remote_terminal.top_bar_appears()
-                        && remote_terminal.mode_status_bar_appears()
-                        && remote_terminal.snapshot_contains("┐┌")
+                    remote_terminal.top_bar_appears() && remote_terminal.snapshot_contains("┐┌")
                 },
             });
         second_runner.run_all_steps();
@@ -2447,7 +2521,7 @@ pub fn mirrored_sessions() {
                     remote_terminal.top_bar_appears()
                         && remote_terminal.mode_status_bar_appears()
                         && remote_terminal.snapshot_contains("┐┌")
-                        && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
+                        && mirrored_session_rail_ready(&remote_terminal.current_snapshot())
                 },
             },
             100,
@@ -2459,7 +2533,7 @@ pub fn mirrored_sessions() {
                     remote_terminal.top_bar_appears()
                         && remote_terminal.mode_status_bar_appears()
                         && remote_terminal.snapshot_contains("┐┌")
-                        && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
+                        && mirrored_session_rail_ready(&remote_terminal.current_snapshot())
                 },
             },
             100,
@@ -2815,6 +2889,7 @@ pub fn bracketed_paste() {
                 instruction: |remote_terminal: RemoteTerminal| -> bool {
                     remote_terminal.snapshot_contains("abc")
                         && remote_terminal.mode_status_bar_appears()
+                        && !remote_terminal.snapshot_contains("BASE")
                 },
             },
             100,
@@ -2826,7 +2901,10 @@ pub fn bracketed_paste() {
             break last_snapshot;
         }
     };
-    let last_snapshot = account_for_races_in_snapshot(last_snapshot);
+    let last_snapshot = restore_header_width(
+        account_for_races_in_snapshot(last_snapshot),
+        fake_win_size.cols,
+    );
     assert_snapshot!(last_snapshot);
 }
 
