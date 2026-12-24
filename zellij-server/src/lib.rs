@@ -79,7 +79,7 @@ use zellij_utils::{
         plugins::PluginAliases,
     },
     ipc::{ClientAttributes, ExitReason, ServerToClientMsg},
-    shared::{default_palette, web_server_base_url},
+    shared::web_server_base_url,
 };
 // Unix session socket ownership is coordinated by one lifetime lease.
 #[cfg(unix)]
@@ -455,7 +455,7 @@ impl SessionMetaData {
                             .unwrap_or_else(Default::default),
                         theme: new_config
                             .theme_config(new_config.options.theme.as_ref())
-                            .unwrap_or_else(|| default_palette().into()),
+                            .unwrap_or_default(),
                         host_theme_dark,
                         host_theme_light,
                         simplified_ui: new_config.options.simplified_ui.unwrap_or(false),
@@ -1131,7 +1131,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                     style: Style {
                         colors: config
                             .theme_config(runtime_config_options.theme.as_ref())
-                            .unwrap_or_else(|| default_palette().into()),
+                            .unwrap_or_default(),
                         rounded_corners: config.ui.pane_frames.rounded_corners,
                         hide_session_name: config.ui.pane_frames.hide_session_name,
                         theme_owns_pane_defaults: false,
@@ -1299,7 +1299,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                     style: Style {
                         colors: config
                             .theme_config(runtime_config_options.theme.as_ref())
-                            .unwrap_or_else(|| default_palette().into()),
+                            .unwrap_or_default(),
                         rounded_corners: config.ui.pane_frames.rounded_corners,
                         hide_session_name: config.ui.pane_frames.hide_session_name,
                         theme_owns_pane_defaults: false,

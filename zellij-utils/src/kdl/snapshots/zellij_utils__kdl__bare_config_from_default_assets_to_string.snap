@@ -402,4 +402,6 @@ load_plugins {
 web_client {
     font "monospace"
 }
+simplified_ui true
+theme "monochrome"
 auto_lock_after_seconds 30

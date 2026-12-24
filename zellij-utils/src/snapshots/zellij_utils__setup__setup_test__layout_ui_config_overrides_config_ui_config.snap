@@ -10527,8 +10527,12 @@ Config {
         },
     },
     options: Options {
-        simplified_ui: None,
-        theme: None,
+        simplified_ui: Some(
+            true,
+        ),
+        theme: Some(
+            "monochrome",
+        ),
         theme_dark: None,
         theme_light: None,
         default_mode: None,
