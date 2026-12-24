@@ -37,6 +37,8 @@ const CLIPBOARD_HINT_TTL_SECONDS: f64 = 2.0;
 /// the sampling run_command and the seconds between samples.
 const RESOURCE_SAMPLE_CONTEXT_KEY: &str = "vc_status_resources";
 const RESOURCE_SAMPLE_SECONDS: f64 = 5.0;
+const RESOURCE_SAMPLE_EARLY_GRACE: Duration = Duration::from_millis(250);
+const RESOURCE_SAMPLE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Exact per-plugin/client lifecycle signal emitted by Screen. Generic
 /// `Visible` is tab-global and cannot distinguish clients viewing different
 /// tabs in a non-mirrored session.
@@ -44,7 +46,7 @@ const VC_STATUS_BAR_VISIBILITY_MESSAGE: &str = "vc.status-bar-visibility.v1";
 // Portable host sample: total CPU% (per-core percentages summed, like top),
 // used RSS KiB and total RAM KiB — Linux via /proc/meminfo, macOS via sysctl —
 // plus available KiB on the root filesystem (df POSIX output, field 4).
-const RESOURCE_SAMPLE_COMMAND: &str = r#"cpu=$(ps -A -o %cpu= | awk '{s+=$1} END {printf "%.0f", s}'); used=$(ps -A -o rss= | awk '{s+=$1} END {print s}'); if [ -r /proc/meminfo ]; then total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); else total=$(( $(sysctl -n hw.memsize) / 1024 )); fi; disk=$(df -P -k / | awk 'NR==2 {print $4}'); printf '%s %s %s %s' "$cpu" "$used" "$total" "$disk""#;
+const RESOURCE_SAMPLE_COMMAND: &str = r#"PATH="$PATH:/usr/sbin:/sbin"; cpu=$(ps -A -o %cpu= | awk '{s+=$1} END {printf "%.0f", s}'); used=$(ps -A -o rss= | awk '{s+=$1} END {print s}'); if [ -r /proc/meminfo ]; then total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo); else total=$(( $(sysctl -n hw.memsize) / 1024 )); fi; disk=$(df -P -k / | awk 'NR==2 {print $4}'); printf '%s %s %s %s' "$cpu" "$used" "$total" "$disk""#;
 const VC_GENERATION_MESSAGE: &str = "vc.generation.v1";
 const VC_LIVE_RUNS_MESSAGE: &str = "vc.live-runs.v1";
 /// A good feed that goes silent for this long is stale: the donor publishes
@@ -93,6 +95,7 @@ struct State {
     resource_sample: Option<ResourceSample>,
     generation: Option<GenerationStatus>,
     resource_sample_in_flight: bool,
+    resource_sample_started_at: Option<Instant>,
     resource_sample_due: Option<Instant>,
     is_visible: bool,
     // Attached-session context in the center zone: `workspace · repo · task`
@@ -320,6 +323,7 @@ impl ZellijPlugin for State {
                 self.mode_info = mode_info;
                 self.recompute_guest_projection();
                 self.base_mode_is_locked = self.mode_info.base_mode == Some(InputMode::Locked);
+                self.ensure_resource_sampling(Instant::now());
             },
             Event::TabUpdate(tabs) => {
                 if self.tabs != tabs {
@@ -358,22 +362,28 @@ impl ZellijPlugin for State {
             },
             Event::Timer(_) => {
                 let now = Instant::now();
-                if self
+                let clipboard_expired = self
                     .clipboard_hint_deadline
-                    .is_some_and(|deadline| now >= deadline)
-                {
+                    .is_some_and(|deadline| now >= deadline);
+                if clipboard_expired {
                     self.clipboard_hint_deadline = None;
                     self.text_copy_destination = None;
                     self.display_system_clipboard_failure = false;
                     should_render = true;
                 }
                 if self.is_visible
-                    && self
-                        .resource_sample_due
-                        .is_some_and(|deadline| now >= deadline)
+                    && let Some(deadline) = self.resource_sample_due
                 {
-                    self.resource_sample_due = None;
-                    self.start_resource_sample();
+                    if now + RESOURCE_SAMPLE_EARLY_GRACE >= deadline {
+                        self.resource_sample_due = None;
+                        self.start_resource_sample();
+                    } else if let Some(remaining) = deadline.checked_duration_since(now)
+                        && remaining <= Duration::from_secs_f64(RESOURCE_SAMPLE_SECONDS)
+                        && !clipboard_expired
+                        && self.clipboard_hint_deadline.is_none()
+                    {
+                        set_timeout(remaining.as_secs_f64().max(0.05));
+                    }
                 }
                 // Donor silence ages a previously good feed into degraded on
                 // the same cadence; hidden bars arm no timer and stay as-is.
@@ -385,6 +395,7 @@ impl ZellijPlugin for State {
                 if context.contains_key(RESOURCE_SAMPLE_CONTEXT_KEY) =>
             {
                 self.resource_sample_in_flight = false;
+                self.resource_sample_started_at = None;
                 if self.is_visible {
                     self.schedule_resource_sample();
                 } else {
@@ -421,9 +432,11 @@ impl ZellijPlugin for State {
             },
             Event::CustomMessage(message, payload) if message == VC_GENERATION_MESSAGE => {
                 should_render = self.apply_generation_payload(&payload);
+                self.ensure_resource_sampling(Instant::now());
             },
             Event::CustomMessage(message, payload) if message == VC_LIVE_RUNS_MESSAGE => {
                 should_render = self.apply_live_runs_payload(&payload);
+                self.ensure_resource_sampling(Instant::now());
             },
             Event::PermissionRequestResult(_) => {
                 if self.is_visible {
@@ -519,24 +532,51 @@ impl State {
         }
         self.resource_sample_due = None;
         self.resource_sample_in_flight = true;
+        self.resource_sample_started_at = Some(Instant::now());
         let mut context = BTreeMap::new();
         context.insert(RESOURCE_SAMPLE_CONTEXT_KEY.to_owned(), "true".to_owned());
         run_command(&["sh", "-c", RESOURCE_SAMPLE_COMMAND], context);
     }
 
+    fn ensure_resource_sampling(&mut self, now: Instant) {
+        if !self.is_visible {
+            return;
+        }
+        if self.resource_sample_in_flight {
+            if self.resource_sample_started_at.is_some_and(|started| {
+                now.saturating_duration_since(started) >= RESOURCE_SAMPLE_IN_FLIGHT_TIMEOUT
+            }) {
+                self.resource_sample_in_flight = false;
+                self.resource_sample_started_at = None;
+            } else {
+                return;
+            }
+        }
+        if self
+            .resource_sample_due
+            .is_none_or(|deadline| now + RESOURCE_SAMPLE_EARLY_GRACE >= deadline)
+        {
+            self.start_resource_sample();
+        }
+    }
+
     fn set_visibility(&mut self, is_visible: bool) -> bool {
-        if self.is_visible == is_visible {
+        if is_visible {
+            let was_visible = self.is_visible;
+            self.is_visible = true;
+            self.ensure_resource_sampling(Instant::now());
+            return !was_visible;
+        }
+        if !self.is_visible {
             return false;
         }
-        self.is_visible = is_visible;
-        if is_visible {
-            self.start_resource_sample();
-        } else {
-            self.resource_sample_due = None;
-            self.clipboard_hint_deadline = None;
-            self.text_copy_destination = None;
-            self.display_system_clipboard_failure = false;
-        }
+        self.is_visible = false;
+        self.resource_sample_in_flight = false;
+        self.resource_sample_started_at = None;
+        self.resource_sample_due = None;
+        self.clipboard_hint_deadline = None;
+        self.text_copy_destination = None;
+        self.display_system_clipboard_failure = false;
         true
     }
 
@@ -1969,6 +2009,139 @@ pub mod tests {
             "invalid".to_owned(),
         )));
         assert!(!state.is_visible);
+    }
+
+    #[test]
+    fn early_timer_within_grace_starts_resource_sample() {
+        let mut state = State {
+            is_visible: true,
+            resource_sample_due: Some(Instant::now() + Duration::from_millis(50)),
+            ..Default::default()
+        };
+
+        state.update(Event::Timer(RESOURCE_SAMPLE_SECONDS));
+        assert!(state.resource_sample_in_flight);
+        assert!(state.resource_sample_started_at.is_some());
+        assert_eq!(state.resource_sample_due, None);
+    }
+
+    #[test]
+    fn stuck_in_flight_sample_recovers_after_timeout() {
+        let mut state = State {
+            is_visible: true,
+            resource_sample_in_flight: true,
+            resource_sample_started_at: Some(
+                Instant::now() - RESOURCE_SAMPLE_IN_FLIGHT_TIMEOUT - Duration::from_secs(1),
+            ),
+            ..Default::default()
+        };
+        let fresh_start = Instant::now();
+        let mut fresh_state = State {
+            is_visible: true,
+            resource_sample_in_flight: true,
+            resource_sample_started_at: Some(fresh_start),
+            ..Default::default()
+        };
+
+        fresh_state.ensure_resource_sampling(fresh_start + Duration::from_secs(1));
+        assert!(fresh_state.resource_sample_in_flight);
+        assert_eq!(fresh_state.resource_sample_started_at, Some(fresh_start));
+
+        let previous_start = state.resource_sample_started_at;
+        state.update(Event::CustomMessage(
+            VC_GENERATION_MESSAGE.to_owned(),
+            r#"{"schema":"vc.generation.v1","running":"4.7.0+gabc","active":"4.7.0+gabc","split":false}"#
+                .to_owned(),
+        ));
+        assert!(state.resource_sample_in_flight);
+        assert_ne!(state.resource_sample_started_at, previous_start);
+        assert_eq!(state.resource_sample_due, None);
+    }
+
+    #[test]
+    fn hiding_clears_stuck_in_flight_so_reattach_resumes_sampling() {
+        let mut state = State {
+            is_visible: true,
+            resource_sample_in_flight: true,
+            resource_sample_started_at: Some(Instant::now()),
+            resource_sample_due: Some(Instant::now() + Duration::from_secs(5)),
+            ..Default::default()
+        };
+
+        assert!(state.update(Event::CustomMessage(
+            VC_STATUS_BAR_VISIBILITY_MESSAGE.to_owned(),
+            "false".to_owned(),
+        )));
+        assert!(!state.resource_sample_in_flight);
+        assert_eq!(state.resource_sample_started_at, None);
+        assert_eq!(state.resource_sample_due, None);
+
+        assert!(state.update(Event::CustomMessage(
+            VC_STATUS_BAR_VISIBILITY_MESSAGE.to_owned(),
+            "true".to_owned(),
+        )));
+        assert!(state.resource_sample_in_flight);
+        assert!(state.resource_sample_started_at.is_some());
+    }
+
+    #[test]
+    fn duplicate_visible_signal_heals_stalled_loop_without_redraw() {
+        let mut missing_due = State {
+            is_visible: true,
+            ..Default::default()
+        };
+        assert!(!missing_due.update(Event::CustomMessage(
+            VC_STATUS_BAR_VISIBILITY_MESSAGE.to_owned(),
+            "true".to_owned(),
+        )));
+        assert!(missing_due.resource_sample_in_flight);
+        assert!(missing_due.resource_sample_started_at.is_some());
+
+        let mut overdue = State {
+            is_visible: true,
+            resource_sample_due: Some(Instant::now() - Duration::from_secs(2)),
+            ..Default::default()
+        };
+        assert!(!overdue.update(Event::CustomMessage(
+            VC_STATUS_BAR_VISIBILITY_MESSAGE.to_owned(),
+            "true".to_owned(),
+        )));
+        assert!(overdue.resource_sample_in_flight);
+        assert_eq!(overdue.resource_sample_due, None);
+    }
+
+    #[test]
+    fn generation_watchdog_restarts_visible_sampler_and_ignores_hidden_bar() {
+        let payload = r#"{"schema":"vc.generation.v1","running":"4.7.0+gabc","active":"4.7.0+gabc","split":false}"#;
+
+        let mut visible = State {
+            is_visible: true,
+            resource_sample_due: Some(Instant::now() - Duration::from_secs(1)),
+            ..Default::default()
+        };
+        visible.update(Event::CustomMessage(
+            VC_GENERATION_MESSAGE.to_owned(),
+            payload.to_owned(),
+        ));
+        assert!(visible.resource_sample_in_flight);
+        assert_eq!(visible.resource_sample_due, None);
+
+        let mut hidden = State {
+            is_visible: false,
+            resource_sample_due: None,
+            ..Default::default()
+        };
+        hidden.update(Event::CustomMessage(
+            VC_GENERATION_MESSAGE.to_owned(),
+            payload.to_owned(),
+        ));
+        assert!(!hidden.resource_sample_in_flight);
+        assert_eq!(hidden.resource_sample_started_at, None);
+    }
+
+    #[test]
+    fn resource_sample_command_adds_sbin_to_path() {
+        assert!(RESOURCE_SAMPLE_COMMAND.contains("/usr/sbin:/sbin"));
     }
 
     #[test]

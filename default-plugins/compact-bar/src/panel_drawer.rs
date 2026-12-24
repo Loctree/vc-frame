@@ -12,7 +12,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use zellij_tile::prelude::*;
 
-use crate::agent_label::{self, agent_from_argv, project_live};
+use crate::agent_label::{
+    self, AgentProjection, agent_from_argv, project_live, should_replace_pane_title,
+};
 
 pub const CONFIG_IS_PANEL_DRAWER: &str = "is_panel_drawer";
 /// The drawer's own title — the shared constant the server pager also uses.
@@ -99,6 +101,9 @@ pub struct PanelRow {
     pub session: Option<String>,
     /// Visible origin label, independent of the physical teleport target.
     pub session_title: Option<String>,
+    /// Populated only when `should_replace_pane_title` chose a synthesized
+    /// discovery label; manual titles stay untouched during narrow refitting.
+    pub discovery: Option<AgentProjection>,
 }
 
 impl PanelRow {
@@ -649,10 +654,14 @@ fn row_from_pane(
     } else {
         live_argv.and_then(|argv| project_live(argv, &pane.title, cwd))
     };
+    let discovery = projected
+        .as_ref()
+        .filter(|projected| should_replace_pane_title(&pane.title, &projected.agent))
+        .cloned();
     PanelRow {
         id: pane.id,
         is_plugin: pane.is_plugin,
-        title: projected
+        title: discovery
             .as_ref()
             .map(|projected| projected.label.clone())
             .unwrap_or_else(|| pane_title(pane)),
@@ -668,6 +677,7 @@ fn row_from_pane(
         pager: None,
         session: None,
         session_title: None,
+        discovery,
     }
 }
 
@@ -867,8 +877,17 @@ impl PanelDrawer {
                 let bullet = if row.hidden { "○" } else { "●" };
                 let prefix = format!("{bullet} {origin}");
                 let budget = cols.saturating_sub(prefix.width());
-                let title = agent_label::refit_discovery_label(&row.title, budget)
-                    .unwrap_or_else(|| row.title.clone());
+                let title = if let Some(proj) = &row.discovery {
+                    agent_label::fit_discovery_label(
+                        proj.state,
+                        &proj.repo,
+                        &proj.agent,
+                        &proj.model,
+                        budget,
+                    )
+                } else {
+                    row.title.clone()
+                };
                 lines.push((format!("{prefix}{title}"), index == self.selected));
             }
             if detail_count > 0 {
@@ -1667,21 +1686,15 @@ mod tests {
             )
         );
         let projected = list(launch, &live);
-        assert_eq!(
-            projected[0].title,
-            "unknown · vc-frame · codex · gpt-6.1-sol"
-        );
+        assert_eq!(projected[0].title, "vc-frame · codex · gpt-6.1-sol");
         live.hydrate_manifest(&snapshot, |_| {
             panic!("an occupied live command is not replaced by a later query")
         });
 
         let replayed = list(launch, &live);
-        assert_eq!(
-            replayed[0].title,
-            "unknown · vc-frame · codex · gpt-6.1-sol"
-        );
+        assert_eq!(replayed[0].title, "vc-frame · codex · gpt-6.1-sol");
         let lagged = list("zsh -l", &live);
-        assert_eq!(lagged[0].title, "unknown · vc-frame · codex · gpt-6.1-sol");
+        assert_eq!(lagged[0].title, "vc-frame · codex · gpt-6.1-sol");
         assert_eq!(pane("zsh -l").terminal_command.as_deref(), Some("zsh -l"));
 
         live.note_command_changed(4, argv(&["/bin/zsh", "-l"]));
@@ -1703,7 +1716,7 @@ mod tests {
         assert_eq!(vacant[0].state, "running");
         live.note_command_changed(4, argv(&["codex", "-m", "gpt-6.1-sol"]));
         let again = list(launch, &live);
-        assert_eq!(again[0].title, "unknown · vc-frame · codex · gpt-6.1-sol");
+        assert_eq!(again[0].title, "vc-frame · codex · gpt-6.1-sol");
     }
 
     #[test]
@@ -1736,7 +1749,7 @@ mod tests {
             &commands,
         );
         let own_row = rows.iter().find(|row| row.session.is_none()).expect("own");
-        assert_eq!(own_row.title, "unknown · vc-frame · codex · gpt-6.1-sol");
+        assert_eq!(own_row.title, "vc-frame · codex · gpt-6.1-sol");
         let foreign_row = rows
             .iter()
             .find(|row| row.session.is_some())
@@ -1837,9 +1850,10 @@ mod tests {
         let codex = listed.iter().find(|row| row.id == 1).unwrap();
         assert!(codex.title.contains("codex") && codex.title.contains("gpt-5.4"));
         assert!(!codex.title.contains("Junie"));
+        assert!(!codex.title.contains("unknown"), "{}", codex.title);
         let claude = listed.iter().find(|row| row.id == 2).unwrap();
-        assert!(claude.title.contains("claude"));
-        assert!(claude.title.contains("unknown"));
+        assert_eq!(claude.title, "claude");
+        assert!(!claude.title.contains("unknown"), "{}", claude.title);
         assert_eq!(
             listed.iter().find(|row| row.id == 3).unwrap().title,
             "notes"
@@ -1914,5 +1928,42 @@ mod tests {
             !visit.title.contains(" · "),
             "a guest visit is not an agent label"
         );
+    }
+
+    #[test]
+    fn explicit_operator_titles_survive_live_agent_projection_and_narrow_refit() {
+        let cases = [
+            (1, "6 · Zespół · agy · vc-frame", &["agy"][..]),
+            (2, "✳ Channel 9 handoff", &["claude"][..]),
+            (
+                3,
+                "Model-X | workspace-b | Review release checklist",
+                &["codex"][..],
+            ),
+            (4, "Task from prompt.md", &["claude"][..]),
+        ];
+        let mut panes = Vec::new();
+        let mut commands = HashMap::new();
+        let mut cwd = HashMap::new();
+        for (id, title, cmd) in cases {
+            panes.push(terminal(id, title));
+            commands.insert(id, argv(cmd));
+            cwd.insert(id, "/src/Vetcoders/vc-frame".to_owned());
+        }
+        let rows =
+            inventory_for_tab_with_cwds(&manifest(&[(0, panes)]), 0, None, true, &cwd, &commands);
+        for (id, title, _) in cases {
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.title, title);
+            assert!(row.discovery.is_none());
+            assert!(!row.title.contains("unknown"), "{}", row.title);
+        }
+
+        let mut drawer = PanelDrawer::default();
+        drawer.replace_rows(rows);
+        let lines = drawer.lines(8, 30);
+        assert_eq!(lines[2].0, "● 6 · Zespół · agy · vc-frame");
+        let narrow = drawer.lines(8, 20);
+        assert_eq!(narrow[2].0, "● 6 · Zespół · agy …");
     }
 }
