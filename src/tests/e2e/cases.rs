@@ -747,10 +747,8 @@ fn snapshot_normalization_ignores_flat_base_swap_ribbon() {
 
 #[test]
 fn snapshot_normalization_keeps_floating_panes_hide_hint() {
-    let unresolved =
-        " (FLOATING PANES VISIBLE): Press ?, <?> to hide.                                                                   \n";
-    let resolved =
-        " (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.                                                              \n";
+    let unresolved = " (FLOATING PANES VISIBLE): Press ?, <?> to hide.                                                                   \n";
+    let resolved = " (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.                                                              \n";
     assert_eq!(
         account_for_races_in_snapshot(unresolved.to_owned()),
         unresolved
@@ -1899,8 +1897,8 @@ pub fn lock_mode() {
                     // Flat chrome paints `⌃g  LOCK` instead of the Powerline
                     // ribbon. The pane also stays `Tab #1` / `Pane #1`; the
                     // previous `shell` rename predicates never match.
-                    let lock_chrome = snapshot.contains("⌃g  LOCK ")
-                        || snapshot.contains("⌃g  LOCK");
+                    let lock_chrome =
+                        snapshot.contains("⌃g  LOCK ") || snapshot.contains("⌃g  LOCK");
                     if remote_terminal.cursor_position_is(7, 2)
                         && snapshot.contains("$ nabc")
                         && snapshot.contains("◉ Tab #1")
