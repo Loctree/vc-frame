@@ -63,8 +63,21 @@ pub fn project_live(argv: &[String], title: &str, cwd: Option<&str>) -> Option<A
     })
 }
 
+fn known_part(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "unknown" {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 pub fn discovery_label(state: &str, repo: &str, agent: &str, model: &str) -> String {
-    format!("{state} · {repo} · {agent} · {model}")
+    [state, repo, agent, model]
+        .into_iter()
+        .filter_map(known_part)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Last path slug, or the component before a `YYYY_MMDD` dispatch day.
@@ -283,10 +296,80 @@ fn exact_agent_status(tokens: &[String]) -> Option<&'static str> {
     }
 }
 
-fn is_agent_token(token: &str) -> bool {
+fn exact_status_phrase(tokens: &[String]) -> bool {
+    match tokens {
+        [one] => bare_status_token(one).is_some(),
+        [first, second] if first == "awaiting" && second == "question" => true,
+        [first, rest @ ..] if is_agent_token(first) => exact_agent_status(rest).is_some(),
+        _ => false,
+    }
+}
+
+fn agent_label_for_token(token: &str) -> Option<&'static str> {
     INTERACTIVE_AGENTS
         .iter()
-        .any(|(name, label)| token == *name || token.eq_ignore_ascii_case(label))
+        .find(|(name, label)| token == *name || token.eq_ignore_ascii_case(label))
+        .map(|(_, label)| *label)
+}
+
+fn is_agent_token(token: &str) -> bool {
+    agent_label_for_token(token).is_some()
+}
+
+fn is_bare_shell_title(trimmed: &str) -> bool {
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let exe = token_basename(trimmed);
+    matches!(
+        exe.as_str(),
+        "zsh" | "bash" | "sh" | "fish" | "nu" | "dash" | "tcsh" | "ksh" | "csh"
+    )
+}
+
+/// Replace only empty, generic, bare-agent, pure-status, or stale foreign-agent
+/// pane titles. Explicit operator/session/OSC titles stay intact.
+pub fn should_replace_pane_title(title: &str, live_agent: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "shell" | "terminal" | "plugin" | "claude code" | "codex cli"
+    ) {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("pane #")
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if is_bare_shell_title(trimmed) {
+        return true;
+    }
+    let (_spinner, rest) = split_leading_spinner(trimmed);
+    let head = rest.split('|').next().unwrap_or(rest).trim();
+    let head_tokens = title_tokens(head);
+    if head_tokens.is_empty() {
+        return true;
+    }
+    if exact_status_phrase(&head_tokens) {
+        return true;
+    }
+    let tokens = title_tokens(rest);
+    if tokens.len() == 1 && is_agent_token(&tokens[0]) {
+        return true;
+    }
+    if let Some(first) = tokens.first()
+        && let Some(title_agent) = agent_label_for_token(first)
+        && !title_agent.eq_ignore_ascii_case(live_agent)
+    {
+        return true;
+    }
+    false
 }
 
 /// Repo and agent stay intact while the model is shortened, then dropped.
@@ -301,12 +384,28 @@ pub fn fit_discovery_label(
     if cols == 0 {
         return String::new();
     }
-    let full = discovery_label(state, repo, agent, model);
+    let state = known_part(state);
+    let repo = known_part(repo);
+    let agent = known_part(agent);
+    let model = known_part(model);
+    let join_parts = |parts: &[Option<&str>]| -> String {
+        parts
+            .iter()
+            .filter_map(|part| *part)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let full = join_parts(&[state, repo, agent, model]);
     if full.width() <= cols {
         return full;
     }
-    let without_model = format!("{state} · {repo} · {agent}");
-    if without_model.width() <= cols {
+    let without_model = join_parts(&[state, repo, agent]);
+    if let Some(model) = model
+        && without_model.width() <= cols
+    {
+        if without_model.is_empty() {
+            return ellipsize(model, cols);
+        }
         let budget = cols.saturating_sub(without_model.width() + " · ".width());
         if budget >= 2 {
             let fitted = ellipsize(model, budget);
@@ -316,13 +415,21 @@ pub fn fit_discovery_label(
         }
         return without_model;
     }
-    let head = format!("{state} · {repo}");
-    if head.width() < cols {
-        let budget = cols.saturating_sub(head.width() + " · ".width());
-        if budget >= 1 {
-            let fitted = ellipsize(agent, budget);
-            if !fitted.is_empty() {
-                return format!("{head} · {fitted}");
+    if without_model.width() <= cols {
+        return without_model;
+    }
+    let head = join_parts(&[state, repo]);
+    if let Some(agent) = agent {
+        if head.is_empty() {
+            return ellipsize(agent, cols);
+        }
+        if head.width() < cols {
+            let budget = cols.saturating_sub(head.width() + " · ".width());
+            if budget >= 1 {
+                let fitted = ellipsize(agent, budget);
+                if !fitted.is_empty() {
+                    return format!("{head} · {fitted}");
+                }
             }
         }
     }
@@ -351,19 +458,6 @@ fn ellipsize(text: &str, cols: usize) -> String {
     }
     out.push('…');
     out
-}
-
-/// Re-fit a label this module produced. Other row titles are left alone.
-pub fn refit_discovery_label(label: &str, cols: usize) -> Option<String> {
-    let mut parts = label.split(" · ");
-    let state = parts.next()?;
-    let repo = parts.next()?;
-    let agent = parts.next()?;
-    let model = parts.next()?;
-    if parts.next().is_some() || !matches!(state, "unknown" | "idle" | "working" | "!") {
-        return None;
-    }
-    Some(fit_discovery_label(state, repo, agent, model, cols))
 }
 
 #[cfg(test)]
@@ -521,10 +615,8 @@ mod tests {
             assert_eq!(projected.repo, "vc-frame");
             assert_eq!(projected.model, "unknown");
             assert_eq!(projected.state, "unknown");
-            assert_eq!(
-                projected.label,
-                format!("unknown · vc-frame · {agent} · unknown")
-            );
+            assert_eq!(projected.label, format!("vc-frame · {agent}"));
+            assert!(!projected.label.contains("unknown"), "{}", projected.label);
         }
         assert!(
             project_live(
@@ -535,5 +627,94 @@ mod tests {
             .is_none(),
             "a vc- utility is not an interactive agent"
         );
+    }
+
+    #[test]
+    fn discovery_label_omits_unknown_parts() {
+        assert_eq!(
+            discovery_label("unknown", "live", "junie", "unknown"),
+            "live · junie"
+        );
+        assert_eq!(
+            discovery_label("unknown", "live", "codex", "m1"),
+            "live · codex · m1"
+        );
+        assert_eq!(
+            discovery_label("idle", "vc-frame", "codex", "gpt-5.4"),
+            "idle · vc-frame · codex · gpt-5.4"
+        );
+        assert_eq!(
+            discovery_label("unknown", "unknown", "claude", "unknown"),
+            "claude"
+        );
+    }
+
+    #[test]
+    fn fit_discovery_label_omits_unknowns_and_keeps_repo_and_agent() {
+        let model = "grok-4.7-very-long-model-name";
+        let medium = fit_discovery_label("unknown", "vc-frame", "codex", model, 32);
+        assert!(!medium.contains("unknown"), "{medium}");
+        assert!(medium.contains("vc-frame"), "{medium}");
+        assert!(medium.contains("codex"), "{medium}");
+        assert!(!medium.contains(model), "{medium}");
+        assert!(medium.width() <= 32, "{medium}");
+    }
+
+    #[test]
+    fn should_replace_pane_title_preserves_operator_titles() {
+        for title in [
+            "",
+            "   ",
+            "Shell",
+            "terminal",
+            "plugin",
+            "Pane #1",
+            "pane #42",
+            "zsh",
+            "-zsh",
+            "/bin/zsh",
+            "/opt/homebrew/bin/fish",
+            "bash",
+            "Junie",
+            "codex",
+            "Claude Code",
+            "Codex CLI",
+            "idle",
+            "working",
+            "!",
+            "?",
+            "awaiting question",
+            "codex idle",
+            "codex working",
+            "codex ?",
+            "codex idle | project",
+            "⠦ awaiting question",
+            "Junie idle working?",
+        ] {
+            assert!(
+                should_replace_pane_title(title, "codex"),
+                "expected replace for {title:?}"
+            );
+        }
+        assert!(should_replace_pane_title("Junie", "junie"));
+        assert!(should_replace_pane_title("codex idle", "codex"));
+
+        for (title, live_agent) in [
+            ("6 · Zespół · agy · vc-frame", "agy"),
+            ("3 · Operator · agy · workspace-a", "agy"),
+            ("✳ Channel 9 handoff", "claude"),
+            ("Model-X | workspace-b | Review release checklist", "codex"),
+            ("Task from prompt.md", "claude"),
+            ("my idle notes", "codex"),
+            ("claude · Task from prompt.md", "claude"),
+            ("cursor-agent · fix bug", "cursor"),
+            ("⠦ compiling the crate", "codex"),
+            ("zsh my task", "codex"),
+        ] {
+            assert!(
+                !should_replace_pane_title(title, live_agent),
+                "expected preserve for {title:?} (live={live_agent})"
+            );
+        }
     }
 }

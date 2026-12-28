@@ -21,8 +21,8 @@ BEFORE_MODEL = "unknown"
 AFTER_AGENT = "codex"
 AFTER_MODEL = "m1"
 
-JUNIE_LABEL = "unknown · live · junie · unknown"
-CODEX_LABEL = "unknown · live · codex · m1"
+JUNIE_LABEL = "live · junie"
+CODEX_LABEL = "live · codex · m1"
 
 # Short enough for the 24% drawer at 167 columns, leaving room for the row prefix.
 MAX_LABEL_COLUMNS = 32
@@ -56,10 +56,11 @@ def _run_controls():
     _check(expected["proves_provider_started"] is False, expected)
     _check(expected["stale_title"] == "Junie", expected)
     _check(expected["state"] == "unknown", expected)
-    _check(JUNIE_LABEL == "unknown · live · junie · unknown", JUNIE_LABEL)
-    _check(CODEX_LABEL == "unknown · live · codex · m1", CODEX_LABEL)
+    _check(JUNIE_LABEL == "live · junie", JUNIE_LABEL)
+    _check(CODEX_LABEL == "live · codex · m1", CODEX_LABEL)
+    _check("unknown" not in JUNIE_LABEL and "unknown" not in CODEX_LABEL, "unknown leaked")
     _check(STALE_TITLE not in JUNIE_LABEL and STALE_TITLE not in CODEX_LABEL, "stale title leaked")
-    _check(" · junie · " in JUNIE_LABEL and JUNIE_LABEL.endswith(" · unknown"), JUNIE_LABEL)
+    _check(JUNIE_LABEL.endswith(" · junie"), JUNIE_LABEL)
     _check(" · codex · " in CODEX_LABEL and CODEX_LABEL.endswith(" · m1"), CODEX_LABEL)
     _check(len(JUNIE_LABEL) <= MAX_LABEL_COLUMNS and len(CODEX_LABEL) <= MAX_LABEL_COLUMNS, "label width")
     _check(JUNIE_LABEL != CODEX_LABEL, "swap must change the row")
