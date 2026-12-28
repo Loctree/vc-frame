@@ -276,6 +276,75 @@ class SessionTruthTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "focus/selection"):
             MODULE.tab_state([{"tab_id": 1, "name": "one"}])
 
+    @mock.patch.object(MODULE.time, "sleep")
+    @mock.patch.object(
+        MODULE,
+        "artifact_tree_snapshot",
+        return_value={"digest": "cp", "files": {}, "root": "/tmp/cp"},
+    )
+    @mock.patch.object(
+        MODULE,
+        "server_processes_for_socket_root",
+        return_value=[{"pid": 7337, "command": "vc-frame --server origin"}],
+    )
+    @mock.patch.object(MODULE, "wait_for_stable_tab_state")
+    @mock.patch.object(MODULE, "query_session_until_stable")
+    @mock.patch.object(MODULE, "session_inventory")
+    def test_runtime_snapshot_retries_list_sessions_until_live_membership_matches(
+        self,
+        inventory: mock.Mock,
+        query: mock.Mock,
+        wait_tabs: mock.Mock,
+        _processes: mock.Mock,
+        _control: mock.Mock,
+        _sleep: mock.Mock,
+    ) -> None:
+        origin_tabs = [
+            {"tab_id": 0, "name": "Launchpad", "active": True, "position": 0}
+        ]
+        peer_tabs = [
+            {"tab_id": 0, "name": "Launchpad", "active": True, "position": 0}
+        ]
+
+        def query_side_effect(
+            _binary: pathlib.Path,
+            _env: dict[str, str],
+            session: str,
+            **_kwargs: object,
+        ) -> object:
+            tabs = origin_tabs if session == "origin" else peer_tabs
+            return MODULE.SessionQuery(
+                state="live",
+                tabs=tabs,
+                list_tabs_exit=0,
+                list_tabs_stderr="",
+                inventory_state="live",
+            )
+
+        query.side_effect = query_side_effect
+        wait_tabs.side_effect = lambda _binary, _env, session, **_kwargs: (
+            origin_tabs if session == "origin" else peer_tabs
+        )
+        # CI job 150034651907: one-shot list-sessions omitted origin while
+        # per-session list-tabs already proved origin and peer live.
+        inventory.side_effect = [
+            {"peer": "live"},
+            {"origin": "live", "peer": "live", "stray": "exited"},
+        ]
+        snapshot = MODULE.runtime_state_snapshot(
+            pathlib.Path("vc-frame"),
+            {"VC_FRAME_SOCKET_DIR": "/tmp/sockets"},
+            {"origin", "peer"},
+            pathlib.Path("/tmp/control"),
+        )
+        self.assertEqual(
+            snapshot["state"]["session_inventory"],
+            {"origin": "live", "peer": "live", "stray": "exited"},
+        )
+        self.assertEqual(snapshot["state"]["sessions"]["origin"]["state"], "live")
+        self.assertEqual(snapshot["state"]["sessions"]["peer"]["state"], "live")
+        self.assertGreaterEqual(inventory.call_count, 2)
+
 
 class EvidenceAndCleanupTests(unittest.TestCase):
     @mock.patch.object(MODULE, "wait_for_stable_tab_state")

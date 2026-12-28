@@ -246,30 +246,35 @@ pub fn voc_chip_missing_binary_keeps_a_readable_host_pane() {
 // what we do here is adjust snapshots for various race conditions that should hopefully be
 // temporary until we can fix them - when adding stuff here, please add a detailed comment
 // explaining the race condition and what needs to be done to solve it
-/// ` BASE ` is the swap-layout ribbon. On the tab bar it replaces trailing
-/// spaces after the plugins load. Put the spaces back when nothing follows it.
+/// ` BASE ` (Powerline) or trailing ` BASE` (flat chrome) is the swap-layout
+/// ribbon. On the tab bar it replaces trailing spaces after the plugins load.
+/// Put the spaces back when nothing follows it. Longest marker first so a
+/// Powerline ribbon is not mistaken for its inner ` BASE`.
 fn blank_inline_base_ribbon(snapshot: &str) -> String {
-    let marker = " BASE ";
+    let markers = [" BASE ", " BASE"];
     let ends_with_newline = snapshot.ends_with('\n');
     let mut lines = snapshot
         .lines()
         .map(|line| {
-            let Some(start) = line.rfind(marker) else {
-                return line.to_owned();
-            };
-            if !line[start + marker.len()..]
-                .chars()
-                .all(|character| character == ' ')
-            {
-                return line.to_owned();
+            for marker in markers {
+                let Some(start) = line.rfind(marker) else {
+                    continue;
+                };
+                if !line[start + marker.len()..]
+                    .chars()
+                    .all(|character| character == ' ')
+                {
+                    continue;
+                }
+                let char_start = line[..start].chars().count();
+                let width = marker.chars().count();
+                let mut chars: Vec<char> = line.chars().collect();
+                for slot in chars.iter_mut().skip(char_start).take(width) {
+                    *slot = ' ';
+                }
+                return chars.into_iter().collect();
             }
-            let char_start = line[..start].chars().count();
-            let width = marker.chars().count();
-            let mut chars: Vec<char> = line.chars().collect();
-            for slot in chars.iter_mut().skip(char_start).take(width) {
-                *slot = ' ';
-            }
-            chars.into_iter().collect()
+            line.to_owned()
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -451,6 +456,12 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     let base_replace = Regex::new(r"Alt <\[\]>  BASE \s*\n").unwrap();
     let base_replace_tmux_mode_1 = Regex::new(r"Alt \[\|SPACE\|Alt \]  BASE \s*\n").unwrap();
     let base_replace_tmux_mode_2 = Regex::new(r"Alt \[\|Alt \]\|SPACE  BASE \s*\n").unwrap();
+    // Flat chrome paints the same race without Powerline. Keep the
+    // width-losing strip so committed snapshots that
+    // already dropped those columns still match.
+    let base_replace_flat = Regex::new(r"  Alt <\[\]>  BASE\s*\n").unwrap();
+    let base_replace_tmux_mode_1_flat = Regex::new(r"  Alt \[\|SPACE\|Alt \]  BASE\s*\n").unwrap();
+    let base_replace_tmux_mode_2_flat = Regex::new(r"  Alt \[\|Alt \]\|SPACE  BASE\s*\n").unwrap();
     let eol_arrow_replace = Regex::new(r"\s*\n").unwrap();
     // Right-edge fleet/host cockpit is non-deterministic across CI hosts
     // (LIVE count, CPU%, MEM, DISK free, HEALTH). Strip it so chrome diffs
@@ -485,6 +496,13 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
         .replace_all(&snapshot, "\n")
         .to_string();
     let snapshot = base_replace_tmux_mode_2
+        .replace_all(&snapshot, "\n")
+        .to_string();
+    let snapshot = base_replace_flat.replace_all(&snapshot, "\n").to_string();
+    let snapshot = base_replace_tmux_mode_1_flat
+        .replace_all(&snapshot, "\n")
+        .to_string();
+    let snapshot = base_replace_tmux_mode_2_flat
         .replace_all(&snapshot, "\n")
         .to_string();
     // The tab bar paints the same BASE swap-layout ribbon on the right of the
@@ -559,7 +577,12 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
                 || trimmed.contains("GEN !")
                 || trimmed.contains("+gSHA")
                 || (!has_pane_border && compact_generation_chip.is_match(trimmed));
+            // The floating-panes hint contains both "PANES" and ` ?` while
+            // keybinds are still unresolved (`Press ?, <?> to hide.`). That is
+            // not the mode/status row.
+            let floating_hint = line.contains("FLOATING PANES VISIBLE");
             let mode_row = !has_pane_border
+                && !floating_hint
                 && (line.contains("LOCK") || line.contains("PANE") || line.contains("TAB"))
                 && (line.contains(" !") || line.contains(" ?"));
             // Locked mode sometimes paints only the session identity, with
@@ -579,14 +602,46 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
     snapshot
 }
 
-fn normalize_client_mode_badge(snapshot: String) -> String {
-    // Mode is client-local: passive/mirrored or idle-auto-locked clients can
-    // paint a different mode badge (e.g. `⚿ L` vs `▷ N`) without changing the
-    // shared session geometry or pane state under test.
-    let client_mode_badge = Regex::new(r"⎮  . [A-Z]   ◉").unwrap();
-    client_mode_badge
-        .replace_all(&snapshot, "⎮  ▷ N   ◉")
-        .to_string()
+/// Default hide-shortcut paint once status-bar keybinds have published.
+/// `floating_panes_are_visible` falls back to `?, <?>` while `ModeInfo`
+/// keybinds are still empty.
+const RESOLVED_FLOATING_PANES_HIDE: &str = "Press Ctrl p, <w> to hide.";
+const UNRESOLVED_FLOATING_PANES_HIDE: &str = "Press ?, <?> to hide.";
+
+fn floating_panes_keybinds_resolved(snapshot: &str) -> bool {
+    snapshot.contains("(FLOATING PANES VISIBLE)")
+        && snapshot.contains(RESOLVED_FLOATING_PANES_HIDE)
+        && !snapshot.contains(UNRESOLVED_FLOATING_PANES_HIDE)
+}
+
+/// The optional Workspace session can occupy rail slot 01, which moves the
+/// mirrored e2e session to `02 ◉ mirrored_sessions`.
+fn mirrored_session_rail_ready(snapshot: &str) -> bool {
+    snapshot.contains("◉ mirrored_sessions")
+}
+
+fn pane_mode_appears(snapshot: &str) -> bool {
+    snapshot.contains("◫ P")
+}
+
+fn resurrected_session_ready(remote_terminal: &RemoteTerminal) -> bool {
+    remote_terminal.status_bar_appears()
+        && remote_terminal.tab_bar_appears()
+        && floating_panes_keybinds_resolved(&remote_terminal.current_snapshot())
+}
+
+fn normalize_client_mode_badge(snapshot: String, badge_pattern: &str) -> String {
+    // Match only the first badge in the compact-bar header. Identical text
+    // in the terminal below belongs to the pane under test.
+    let (header, pane_content) = snapshot.split_at(snapshot.find('\n').unwrap_or(snapshot.len()));
+    let badge = Regex::new(badge_pattern).unwrap();
+    let header = badge.replace(header, "⎮  ▷ N   ◉");
+    format!("{header}{pane_content}")
+}
+
+fn normalize_watcher_current_input_mode(snapshot: String) -> String {
+    // After detach/reattach only LOCKED and NORMAL are interchangeable.
+    normalize_client_mode_badge(snapshot, "⎮  ⚿ L   ◉")
 }
 
 fn normalize_mirrored_guide_content(snapshot: String) -> String {
@@ -596,7 +651,8 @@ fn normalize_mirrored_guide_content(snapshot: String) -> String {
             "─".repeat(captures[0].chars().count())
         })
         .to_string();
-    let snapshot = normalize_client_mode_badge(snapshot);
+    // Mirrored clients can also paint PANE while their peer paints NORMAL.
+    let snapshot = normalize_client_mode_badge(snapshot, r"⎮  . [A-Z]   ◉");
     snapshot
         .split('\n')
         .enumerate()
@@ -669,9 +725,63 @@ fn snapshot_normalization_ignores_late_base_swap_ribbon() {
 }
 
 #[test]
+fn snapshot_normalization_ignores_flat_base_swap_ribbon() {
+    // CI job 149912385719 focus_pane_with_mouse first line (legacy width vs
+    // flat race). The width-losing strip must map them onto each other.
+    let pending = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                \n";
+    let landed = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                  Alt <[]>  BASE  \n";
+    let pending_n = account_for_races_in_snapshot(pending.to_owned());
+    let landed_n = account_for_races_in_snapshot(landed.to_owned());
+    assert_eq!(pending_n, landed_n);
+    assert!(!pending_n.contains("BASE"));
+    assert!(!pending_n.contains("Alt <[]>"));
+    // Same-width inline BASE (bracketed_paste): blank in place, keep 120 cols.
+    let pending_120 = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                                  \n";
+    let landed_120 = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. (e2e-test)   ◉ Tab #1  ×                                                                            BASE  \n";
+    let pending_120_n = account_for_races_in_snapshot(pending_120.to_owned());
+    let landed_120_n = account_for_races_in_snapshot(landed_120.to_owned());
+    assert_eq!(pending_120_n, landed_120_n);
+    assert_eq!(pending_120_n.trim_end_matches('\n').chars().count(), 120);
+    assert!(!pending_120_n.contains("BASE"));
+}
+
+#[test]
+fn snapshot_normalization_keeps_floating_panes_hide_hint() {
+    let unresolved = " (FLOATING PANES VISIBLE): Press ?, <?> to hide.                                                                   \n";
+    let resolved = " (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.                                                              \n";
+    assert_eq!(
+        account_for_races_in_snapshot(unresolved.to_owned()),
+        unresolved
+    );
+    assert_eq!(account_for_races_in_snapshot(resolved.to_owned()), resolved);
+    assert_ne!(
+        account_for_races_in_snapshot(unresolved.to_owned()),
+        "STATUS\n"
+    );
+}
+
+fn restore_header_width(snapshot: String, width: usize) -> String {
+    // Flat BASE width-losing can shrink a 120-col tab-bar line to 102 cols.
+    // Snapshots recorded without that ribbon still expect the original width.
+    let ends_with_newline = snapshot.ends_with('\n');
+    let mut lines: Vec<String> = snapshot.lines().map(str::to_owned).collect();
+    if let Some(first) = lines.first_mut() {
+        let count = first.chars().count();
+        if count < width {
+            first.push_str(&" ".repeat(width - count));
+        }
+    }
+    let mut restored = lines.join("\n");
+    if ends_with_newline {
+        restored.push('\n');
+    }
+    restored
+}
+
+#[test]
 fn snapshot_normalization_ignores_launchpad_chip_and_workspace_row() {
-    let launchpad = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Launchpad  x +2 + Tab         Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
-    let canonical = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Tab #1  x +2 + Tab            Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
+    let launchpad = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Launchpad  x +2 + Tab           Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
+    let canonical = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Tab #1  x +2 + Tab              Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa \n";
     assert_eq!(
         account_for_races_in_snapshot(launchpad.to_owned()),
         account_for_races_in_snapshot(canonical.to_owned())
@@ -850,8 +960,42 @@ fn mirrored_snapshot_normalization_ignores_client_local_mode() {
     let normal = "𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. ⎮  ▷ N   ◉ Start here";
     let pane = "𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. ⎮  ◫ P   ◉ Start here";
     assert_eq!(
-        normalize_mirrored_guide_content(normal.to_owned()),
-        normalize_mirrored_guide_content(pane.to_owned())
+        normalize_mirrored_guide_content(format!("{pane}\n{pane}")),
+        format!("{normal}\n{pane}")
+    );
+}
+
+#[test]
+fn resurrected_floating_panes_wait_rejects_unresolved_keybind_placeholder() {
+    // Exact CI job 150034652128 / PR #32 footer paints.
+    let resolved = "STATUS\n (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.\n";
+    let pending = "STATUS\n (FLOATING PANES VISIBLE): Press ?, <?> to hide.\n";
+    assert!(floating_panes_keybinds_resolved(resolved));
+    assert!(!floating_panes_keybinds_resolved(pending));
+    assert!(!floating_panes_keybinds_resolved(
+        "(FLOATING PANES VISIBLE) still loading"
+    ));
+}
+
+#[test]
+fn watcher_final_snapshot_normalizes_only_normal_and_locked_mode() {
+    // Exact CI job 150034652128 watcher-2 first lines.
+    let locked = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ⚿ L   ◉ Launchpad [ ] x +2 + Tab        Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa ";
+    let normal = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ▷ N   ◉ Launchpad [ ] x +2 + Tab        Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa ";
+    let pane = "        𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.    ⎮  ◫ P   ◉ Launchpad [ ] x +2 + Tab        Voc · ✍ Composer  · Panels  1  · ❯_ Quick cmd  ☾  Aa ";
+    assert_eq!(
+        normalize_watcher_current_input_mode(normal.to_owned()),
+        normal
+    );
+    assert_eq!(
+        normalize_watcher_current_input_mode(locked.to_owned()),
+        normal
+    );
+    assert_eq!(normalize_watcher_current_input_mode(pane.to_owned()), pane);
+    let header_and_pane = format!("{locked}\n{locked}");
+    assert_eq!(
+        normalize_watcher_current_input_mode(header_and_pane),
+        format!("{normal}\n{locked}")
     );
 }
 
@@ -1749,11 +1893,18 @@ pub fn lock_mode() {
                 name: "Wait for terminal to render sent keys",
                 instruction: |remote_terminal: RemoteTerminal| -> bool {
                     let mut step_is_complete = false;
+                    let snapshot = remote_terminal.current_snapshot();
+                    // Flat chrome paints `⌃g  LOCK` instead of the Powerline
+                    // ribbon. The pane also stays `Tab #1` / `Pane #1`; the
+                    // previous `shell` rename predicates never match.
+                    let lock_chrome =
+                        snapshot.contains("⌃g  LOCK ") || snapshot.contains("⌃g  LOCK");
                     if remote_terminal.cursor_position_is(7, 2)
-                        && remote_terminal.snapshot_contains("$ nabc")
-                        && remote_terminal.snapshot_contains("◉ shell")
-                        && remote_terminal.snapshot_contains("┌ shell ")
-                        && remote_terminal.snapshot_contains("⌃g  LOCK ")
+                        && snapshot.contains("$ nabc")
+                        && snapshot.contains("◉ Tab #1")
+                        && snapshot.contains("┌ Pane #1")
+                        && lock_chrome
+                        && remote_terminal.status_bar_appears()
                     {
                         // text has been entered into the only terminal pane
                         step_is_complete = true;
@@ -1975,9 +2126,7 @@ pub fn quit_and_resurrect_session() {
         let last_snapshot = runner.take_snapshot_after(Step {
             name: "Wait for session to be resurrected",
             instruction: |remote_terminal: RemoteTerminal| -> bool {
-                remote_terminal.snapshot_contains("(FLOATING PANES VISIBLE)")
-                    && remote_terminal.status_bar_appears()
-                    && remote_terminal.tab_bar_appears()
+                resurrected_session_ready(&remote_terminal)
             },
         });
         if runner.test_timed_out && test_attempts > 0 {
@@ -2032,14 +2181,15 @@ pub fn quit_and_resurrect_session_with_viewport_serialization() {
             },
         });
         runner.run_all_steps();
-        let last_snapshot = runner.take_snapshot_after(Step {
-            name: "Wait for session to be resurrected",
-            instruction: |remote_terminal: RemoteTerminal| -> bool {
-                remote_terminal.snapshot_contains("(FLOATING PANES VISIBLE)")
-                    && remote_terminal.status_bar_appears()
-                    && remote_terminal.tab_bar_appears()
+        let last_snapshot = runner.take_snapshot_after_with_retries(
+            Step {
+                name: "Wait for session to be resurrected",
+                instruction: |remote_terminal: RemoteTerminal| -> bool {
+                    resurrected_session_ready(&remote_terminal)
+                },
             },
-        });
+            100,
+        );
         if runner.test_timed_out && test_attempts > 0 {
             test_attempts -= 1;
             continue;
@@ -2311,22 +2461,38 @@ pub fn mirrored_sessions() {
                     instruction: |remote_terminal: RemoteTerminal| -> bool {
                         remote_terminal.top_bar_appears()
                             && remote_terminal.mode_status_bar_appears()
-                            && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
+                            && mirrored_session_rail_ready(&remote_terminal.current_snapshot())
                     },
                 });
         first_runner.run_all_steps();
 
         let mut second_runner = RemoteRunner::new_existing_session(fake_win_size, session_name)
             .dont_panic()
+            .retry_pause_ms(400)
+            .add_step(Step {
+                name: "Enter pane mode",
+                instruction: |mut remote_terminal: RemoteTerminal| -> bool {
+                    let snapshot = remote_terminal.current_snapshot();
+                    if remote_terminal.top_bar_appears() && mirrored_session_rail_ready(&snapshot) {
+                        if pane_mode_appears(&snapshot) {
+                            true
+                        } else if remote_terminal.mode_status_bar_appears() {
+                            remote_terminal.send_key(&PANE_MODE);
+                            false
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                },
+            })
             .add_step(Step {
                 name: "Split pane to the right",
                 instruction: |mut remote_terminal: RemoteTerminal| -> bool {
-                    if remote_terminal.top_bar_appears()
-                        && remote_terminal.mode_status_bar_appears()
-                        && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
-                    {
-                        remote_terminal.send_key(&PANE_MODE);
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    if remote_terminal.snapshot_contains("┐┌") {
+                        true
+                    } else if pane_mode_appears(&remote_terminal.current_snapshot()) {
                         remote_terminal.send_key(&SPLIT_RIGHT_IN_PANE_MODE);
                         true
                     } else {
@@ -2337,9 +2503,7 @@ pub fn mirrored_sessions() {
             .add_step(Step {
                 name: "Wait for split pane to appear",
                 instruction: |remote_terminal: RemoteTerminal| -> bool {
-                    remote_terminal.top_bar_appears()
-                        && remote_terminal.mode_status_bar_appears()
-                        && remote_terminal.snapshot_contains("┐┌")
+                    remote_terminal.top_bar_appears() && remote_terminal.snapshot_contains("┐┌")
                 },
             });
         second_runner.run_all_steps();
@@ -2355,7 +2519,7 @@ pub fn mirrored_sessions() {
                     remote_terminal.top_bar_appears()
                         && remote_terminal.mode_status_bar_appears()
                         && remote_terminal.snapshot_contains("┐┌")
-                        && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
+                        && mirrored_session_rail_ready(&remote_terminal.current_snapshot())
                 },
             },
             100,
@@ -2367,7 +2531,7 @@ pub fn mirrored_sessions() {
                     remote_terminal.top_bar_appears()
                         && remote_terminal.mode_status_bar_appears()
                         && remote_terminal.snapshot_contains("┐┌")
-                        && remote_terminal.snapshot_contains("01 ◉ mirrored_sessions")
+                        && mirrored_session_rail_ready(&remote_terminal.current_snapshot())
                 },
             },
             100,
@@ -2723,6 +2887,7 @@ pub fn bracketed_paste() {
                 instruction: |remote_terminal: RemoteTerminal| -> bool {
                     remote_terminal.snapshot_contains("abc")
                         && remote_terminal.mode_status_bar_appears()
+                        && !remote_terminal.snapshot_contains("BASE")
                 },
             },
             100,
@@ -2734,7 +2899,10 @@ pub fn bracketed_paste() {
             break last_snapshot;
         }
     };
-    let last_snapshot = account_for_races_in_snapshot(last_snapshot);
+    let last_snapshot = restore_header_width(
+        account_for_races_in_snapshot(last_snapshot),
+        fake_win_size.cols,
+    );
     assert_snapshot!(last_snapshot);
 }
 
@@ -3687,7 +3855,7 @@ pub fn watcher_client_functionality() {
 
     let main_client_snapshot = account_for_races_in_snapshot(main_client_snapshot);
     let watcher_snapshot =
-        normalize_client_mode_badge(account_for_races_in_snapshot(watcher_snapshot));
+        normalize_watcher_current_input_mode(account_for_races_in_snapshot(watcher_snapshot));
     assert_snapshot!(main_client_snapshot);
     assert_snapshot!(watcher_snapshot);
 }

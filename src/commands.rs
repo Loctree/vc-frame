@@ -34,7 +34,7 @@ use zellij_utils::web_authentication_tokens::{
 use miette::{Report, Result};
 use zellij_server::{os_input_output::get_server_os_input, start_server as start_server_impl};
 use zellij_utils::{
-    cli::{CliAction, CliArgs, Command, SessionCommand, Sessions},
+    cli::{CliAction, CliArgs, Command, Sessions},
     data::{ConnectToSession, LayoutInfo},
     envs,
     input::{
@@ -837,10 +837,12 @@ fn start_client_with_initial_tab(opts: CliArgs, initial_tab: Option<usize>) {
                     std::process::exit(2);
                 }
             } else {
-                let config_options = match options.as_deref() {
-                    Some(SessionCommand::Options(o)) => config_options.merge_from_cli(o.to_owned()),
-                    None => config_options,
-                };
+                // Attach Options were already merged in Setup::from_cli_args
+                // via Options::merge (last-wins). Do not merge_from_cli again:
+                // that XOR of explicit booleans inverts --simplified-ui
+                // true|false. Reconnect rewrites options to None and reloads
+                // config_options_without_layout (already merged once). Remote
+                // attach still rejects options above.
                 should_create_detached = create_background;
 
                 let expected = match reconnect_to_session.as_ref() {

@@ -2987,8 +2987,8 @@ impl Options {
             " ",
             "// Use a simplified UI without special fonts (arrow glyphs)",
             "// Options:",
-            "//   - true",
-            "//   - false (Default)",
+            "//   - true (Default)",
+            "//   - false",
             "// ",
         );
 
@@ -3045,8 +3045,8 @@ impl Options {
         let comment_text = format!(
             "{}\n{}\n{}\n{}",
             " ",
-            "// Choose the theme that is specified in the themes section.",
-            "// Default: default",
+            "// Choose a bundled theme or a theme defined in the themes section.",
+            "// Default: monochrome",
             "// ",
         );
 
