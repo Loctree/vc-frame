@@ -18,7 +18,7 @@ use zellij_tile::prelude::*;
 use zellij_tile_utils::{palette_match, style};
 
 use first_line::{PROJECTION_DENSITY_LADDER, ProjectionDensity, first_line};
-use one_line_ui::{center_zone_placement, full_mode_indicator_width, one_line_ui};
+use one_line_ui::{center_zone_placement, one_line_ui};
 use second_line::{
     floating_panes_are_visible, fullscreen_panes_to_hide, keybinds,
     locked_floating_panes_are_visible, locked_fullscreen_panes_to_hide, system_clipboard_error,
@@ -64,8 +64,6 @@ const STATUS_SEAM_CELLS: usize = 2;
 /// Columns the resting-mode hint ("Ctrl g LOCK") keeps for itself before
 /// the status segment may claim the rest of the bar.
 const RESTING_HINT_RESERVE: usize = 16;
-/// Leave half of an action-mode row available for its shortcuts.
-const ACTION_STATUS_FRACTION: usize = 2;
 
 // Floor for a renderable frame: anything below is a transient startup event,
 // not a legal surface. Kept far below the comfortable chrome minimum
@@ -729,6 +727,9 @@ impl State {
     }
 
     pub fn center_projection_for_width(&self, cols: usize) -> LinePart {
+        if self.mode_info.mode != InputMode::Locked {
+            return LinePart::default();
+        }
         // Remaining-space priority, not a hard width threshold — with vitals
         // first: if the vitals segment had to shed anything at this width,
         // the projection is already gone (the documented order projection →
@@ -862,36 +863,17 @@ impl State {
         segment
     }
 
-    fn normal_hint_reserve(&self) -> usize {
-        let separator = if !self.mode_info.capabilities.arrow_fonts {
-            ARROW_SEPARATOR
-        } else {
-            ""
-        };
-        full_mode_indicator_width(&self.mode_info, separator, self.base_mode_is_locked)
-            .max(RESTING_HINT_RESERVE)
-    }
-
+    /// Two-mode contract: LOCK owns the monitors on the right; every shortcut
+    /// mode hands 100% of the bar width to its shortcuts.
     fn bottom_right_segment(&self, active_tab: Option<&TabInfo>, cols: usize) -> LinePart {
+        if self.mode_info.mode != InputMode::Locked {
+            return LinePart::default();
+        }
         let min_chip = self.generation_status(true).len;
-        let budget = match self.mode_info.mode {
-            InputMode::Locked => cols
-                .saturating_sub(RESTING_HINT_RESERVE)
-                .max(min_chip)
-                .min(cols.saturating_sub(STATUS_SEAM_CELLS + 1)),
-            InputMode::Normal => {
-                let reserve = self.normal_hint_reserve();
-                let remaining = cols.saturating_sub(reserve + STATUS_SEAM_CELLS);
-                if remaining >= min_chip {
-                    remaining
-                } else {
-                    cols.saturating_sub(RESTING_HINT_RESERVE)
-                        .max(min_chip)
-                        .min(cols.saturating_sub(STATUS_SEAM_CELLS + 1))
-                }
-            },
-            _ => cols / ACTION_STATUS_FRACTION,
-        };
+        let budget = cols
+            .saturating_sub(RESTING_HINT_RESERVE)
+            .max(min_chip)
+            .min(cols.saturating_sub(STATUS_SEAM_CELLS + 1));
         self.right_status_segment(active_tab, budget)
     }
 
@@ -947,12 +929,12 @@ impl State {
 
     fn classic_first_line(&self, cols: usize, separator: &str) -> LinePart {
         let right = self.bottom_right_segment(None, cols);
-        let mut line = first_line(
-            &self.mode_info,
-            None,
-            cols.saturating_sub(right.len + STATUS_SEAM_CELLS + 1),
-            separator,
-        );
+        let first_line_cols = if right.len > 0 {
+            cols.saturating_sub(right.len + STATUS_SEAM_CELLS + 1)
+        } else {
+            cols
+        };
+        let mut line = first_line(&self.mode_info, None, first_line_cols, separator);
         if right.len > 0 && cols > line.len + right.len {
             let padding = cols - line.len - right.len - 1;
             line.append(&LinePart {
@@ -1608,7 +1590,7 @@ pub mod tests {
     }
 
     #[test]
-    fn generation_replaces_layout_in_locked_and_manipulation_modes() {
+    fn generation_replaces_layout_in_locked_mode_only() {
         let mut state = State {
             tabs: vec![TabInfo {
                 active: true,
@@ -1618,22 +1600,43 @@ pub mod tests {
             ..Default::default()
         };
         assert!(state.apply_generation_payload(r#"{"schema":"vc.generation.v1","running":"4.3.1+gf8debfd6","active":"4.3.1+gf8debfd6","split":false}"#));
+        state.mode_info.mode = InputMode::Locked;
+        let rendered = state.compose_single_row(120);
+        let text = visible_cells(&rendered);
+        assert!(text.contains("4.3.1+gf8debfd6"), "{text}");
+        assert!(!text.contains("VERTICAL"));
+        assert!(text.contains("HEALTH ? 4.3.1+gf8debfd6"), "{text}");
+        let classic = visible_cells(&state.classic_first_line(120, "").part);
+        assert!(classic.contains("4.3.1+gf8debfd6"), "{classic}");
+        assert!(!classic.contains("VERTICAL"));
+
         for mode in [
-            InputMode::Locked,
             InputMode::Normal,
             InputMode::Pane,
             InputMode::Tab,
             InputMode::Resize,
         ] {
             state.mode_info.mode = mode;
-            let rendered = state.compose_single_row(120);
-            let text = visible_cells(&rendered);
-            assert!(text.contains("4.3.1+gf8debfd6"), "{mode:?}: {text}");
-            assert!(!text.contains("VERTICAL"));
-            let classic = visible_cells(&state.classic_first_line(120, "").part);
-            assert!(classic.contains("4.3.1+gf8debfd6"), "{mode:?}: {classic}");
-            assert!(!classic.contains("VERTICAL"));
-            assert!(text.contains("HEALTH ? 4.3.1+gf8debfd6"), "{text}");
+            for row in [
+                state.compose_single_row(120),
+                state.classic_first_line(120, "").part,
+            ] {
+                let text = visible_cells(&row);
+                for forbidden in [
+                    "4.3.1+gf8debfd6",
+                    "HEALTH",
+                    "LIVE",
+                    "CPU",
+                    "MEM",
+                    "DISK",
+                    "VERTICAL",
+                ] {
+                    assert!(
+                        !text.contains(forbidden),
+                        "{mode:?} must omit {forbidden:?}: {text}"
+                    );
+                }
+            }
         }
     }
 
@@ -1667,7 +1670,11 @@ pub mod tests {
             state.mode_info.mode = mode;
             for cols in [24, 36, 60, 80, 120] {
                 let row = visible_cells(&state.compose_single_row(cols));
-                assert!(row.contains("gf8debfd6 !"), "{mode:?} {cols}: {row}");
+                if mode == InputMode::Locked {
+                    assert!(row.contains("gf8debfd6 !"), "{mode:?} {cols}: {row}");
+                } else {
+                    assert!(!row.contains("gf8debfd6"), "{mode:?} {cols}: {row}");
+                }
                 assert!(row.width() <= cols, "{mode:?} {cols}: {row}");
             }
         }
@@ -1688,32 +1695,274 @@ pub mod tests {
     }
 
     #[test]
-    fn status_across_modes_keeps_resources_visible_and_disk_last_to_drop() {
+    fn two_mode_contract_gives_locked_monitors_and_shortcut_modes_full_width() {
         let mut state = State {
             resource_sample: parse_resource_sample(b"768 33030144 50331648 23068672"),
             ..state_with_live_run_count(3)
         };
+        assert!(state.apply_generation_payload(
+            r#"{"schema":"vc.generation.v1","running":"4.7.0+gf8debfd6","active":"4.7.0+gf8debfd6","split":false}"#
+        ));
+        assert!(state.apply_live_runs_payload(
+            r#"{"schema":"vc.live-runs.v1","runs":[{"run_id":"r1","operator_session":"workspace-a","repo":"alpha","task_title":"Task A"}]}"#
+        ));
+        assert!(state.attach_session("workspace-a"));
+
+        state.mode_info.mode = InputMode::Locked;
+        for row in [
+            state.compose_single_row(200),
+            state.classic_first_line(200, "").part,
+        ] {
+            let text = visible_cells(&row);
+            for field in ["LIVE", "CPU", "MEM", "DISK", "HEALTH", "4.7.0+gf8debfd6"] {
+                assert!(text.contains(field), "Locked missing {field}: {text}");
+            }
+            assert!(text.width() <= 200);
+        }
+        let narrow = visible_cells(&state.right_status_segment(None, 55).part);
+        assert!(narrow.contains("DISK"), "{narrow}");
+        assert!(!narrow.contains("CPU"), "{narrow}");
+
         for mode in [
             InputMode::Normal,
-            InputMode::Locked,
-            InputMode::Tab,
             InputMode::Pane,
+            InputMode::Tab,
+            InputMode::Resize,
+            InputMode::Move,
+            InputMode::Scroll,
+            InputMode::Search,
+            InputMode::Session,
         ] {
             state.mode_info.mode = mode;
+            assert_eq!(
+                state.center_projection_for_width(200).len,
+                0,
+                "{mode:?} must not show center guest projection"
+            );
+            assert_eq!(
+                state.bottom_right_segment(None, 200).len,
+                0,
+                "{mode:?} must not reserve right-side telemetry width"
+            );
             for row in [
                 state.compose_single_row(200),
                 state.classic_first_line(200, "").part,
             ] {
                 let text = visible_cells(&row);
-                for field in ["LIVE", "CPU", "MEM", "DISK", "HEALTH"] {
-                    assert!(text.contains(field), "{mode:?} missing {field}: {text}");
+                for forbidden in [
+                    "LIVE",
+                    "CPU",
+                    "MEM",
+                    "DISK",
+                    "HEALTH",
+                    "GEN",
+                    "4.7.0+",
+                    "workspace-a",
+                ] {
+                    assert!(
+                        !text.contains(forbidden),
+                        "{mode:?} must omit {forbidden:?}: {text}"
+                    );
                 }
                 assert!(text.width() <= 200);
             }
         }
-        let narrow = visible_cells(&state.right_status_segment(None, 45).part);
-        assert!(narrow.contains("DISK"), "{narrow}");
-        assert!(!narrow.contains("CPU"), "{narrow}");
+    }
+
+    #[test]
+    fn pane_mode_at_130_cols_keeps_later_shortcuts_without_telemetry() {
+        let ctrl_char = |ch| KeyWithModifier::new(BareKey::Char(ch)).with_ctrl_modifier();
+        let bare_char = |ch| KeyWithModifier::new(BareKey::Char(ch));
+        let switch = |mode| vec![Action::SwitchToMode { input_mode: mode }];
+        let pane_binds = vec![
+            (ctrl_char('p'), switch(InputMode::Normal)),
+            (
+                bare_char('n'),
+                vec![
+                    Action::NewPane {
+                        direction: None,
+                        pane_name: None,
+                        start_suppressed: false,
+                    },
+                    TO_NORMAL,
+                ],
+            ),
+            (
+                bare_char('h'),
+                vec![Action::MoveFocus {
+                    direction: Direction::Left,
+                }],
+            ),
+            (
+                bare_char('j'),
+                vec![Action::MoveFocus {
+                    direction: Direction::Down,
+                }],
+            ),
+            (
+                bare_char('k'),
+                vec![Action::MoveFocus {
+                    direction: Direction::Up,
+                }],
+            ),
+            (
+                bare_char('l'),
+                vec![Action::MoveFocus {
+                    direction: Direction::Right,
+                }],
+            ),
+            (bare_char('x'), vec![Action::CloseFocus, TO_NORMAL]),
+            (
+                bare_char('c'),
+                vec![
+                    Action::SwitchToMode {
+                        input_mode: InputMode::RenamePane,
+                    },
+                    Action::PaneNameInput { input: vec![0] },
+                ],
+            ),
+            (
+                bare_char('f'),
+                vec![Action::ToggleFocusFullscreen, TO_NORMAL],
+            ),
+            (bare_char('w'), vec![Action::ToggleFloatingPanes, TO_NORMAL]),
+            (
+                bare_char('e'),
+                vec![Action::TogglePaneEmbedOrFloating, TO_NORMAL],
+            ),
+            (
+                bare_char('r'),
+                vec![
+                    Action::NewPane {
+                        direction: Some(Direction::Right),
+                        pane_name: None,
+                        start_suppressed: false,
+                    },
+                    TO_NORMAL,
+                ],
+            ),
+            (
+                bare_char('d'),
+                vec![
+                    Action::NewPane {
+                        direction: Some(Direction::Down),
+                        pane_name: None,
+                        start_suppressed: false,
+                    },
+                    TO_NORMAL,
+                ],
+            ),
+            (
+                bare_char('s'),
+                vec![
+                    Action::NewStackedPane {
+                        command: None,
+                        pane_name: None,
+                        near_current_pane: false,
+                        tab_id: None,
+                    },
+                    TO_NORMAL,
+                ],
+            ),
+        ];
+        let keybinds = vec![
+            (
+                InputMode::Normal,
+                vec![
+                    (ctrl_char('g'), switch(InputMode::Locked)),
+                    (ctrl_char('p'), switch(InputMode::Pane)),
+                    (ctrl_char('t'), switch(InputMode::Tab)),
+                    (ctrl_char('n'), switch(InputMode::Resize)),
+                    (ctrl_char('h'), switch(InputMode::Move)),
+                    (ctrl_char('s'), switch(InputMode::Scroll)),
+                    (ctrl_char('o'), switch(InputMode::Session)),
+                    (ctrl_char('q'), vec![Action::Quit]),
+                ],
+            ),
+            (InputMode::Pane, pane_binds),
+            (
+                InputMode::Tab,
+                vec![(ctrl_char('t'), switch(InputMode::Normal))],
+            ),
+            (
+                InputMode::Resize,
+                vec![(ctrl_char('n'), switch(InputMode::Normal))],
+            ),
+            (
+                InputMode::Move,
+                vec![(ctrl_char('h'), switch(InputMode::Normal))],
+            ),
+            (
+                InputMode::Scroll,
+                vec![(ctrl_char('s'), switch(InputMode::Normal))],
+            ),
+            (
+                InputMode::Session,
+                vec![(ctrl_char('o'), switch(InputMode::Normal))],
+            ),
+        ];
+        let mut state = State {
+            resource_sample: parse_resource_sample(b"768 33030144 50331648 23068672"),
+            mode_info: ModeInfo {
+                mode: InputMode::Pane,
+                base_mode: Some(InputMode::Normal),
+                keybinds,
+                capabilities: PluginCapabilities { arrow_fonts: true },
+                ..ModeInfo::default()
+            },
+            ..state_with_live_run_count(3)
+        };
+        assert!(state.apply_generation_payload(
+            r#"{"schema":"vc.generation.v1","running":"4.7.0+gf8debfd6","active":"4.7.0+gf8debfd6","split":false}"#
+        ));
+        assert!(state.apply_live_runs_payload(
+            r#"{"schema":"vc.live-runs.v1","runs":[{"run_id":"r1","operator_session":"workspace-a","repo":"alpha","task_title":"Task A"}]}"#
+        ));
+        assert!(state.attach_session("workspace-a"));
+
+        for cols in [125, 130, 135] {
+            assert_eq!(state.center_projection_for_width(cols).len, 0);
+            assert_eq!(state.bottom_right_segment(None, cols).len, 0);
+            let row = decode_serialized_cells(&state.compose_single_row(cols));
+            for forbidden in [
+                "LIVE",
+                "CPU",
+                "MEM",
+                "DISK",
+                "HEALTH",
+                "GEN",
+                "4.7.0+",
+                "gf8debfd6",
+                "workspace-a",
+            ] {
+                assert!(
+                    !row.contains(forbidden),
+                    "Pane row at {cols} cols must omit {forbidden:?}: {row}"
+                );
+            }
+            for shortcut in [
+                "New",
+                "Move",
+                "Close",
+                "Rename",
+                "Fullscreen",
+                "Floating",
+                "Embed",
+                "Right",
+                "Down",
+            ] {
+                assert!(
+                    row.contains(shortcut),
+                    "Pane row at {cols} cols must keep {shortcut:?}: {row}"
+                );
+            }
+            if cols >= 135 {
+                assert!(
+                    row.contains("Stack"),
+                    "Pane row at {cols} cols must keep \"Stack\": {row}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1752,8 +2001,8 @@ pub mod tests {
 
         state.mode_info.mode = InputMode::Normal;
         let normal = state.bottom_right_segment(None, 80);
-        assert!(!normal.part.contains("Composer"));
-        assert!(!normal.part.contains("Quick cmd"));
+        assert_eq!(normal.len, 0);
+        assert!(normal.part.is_empty());
     }
 
     #[test]
@@ -2757,25 +3006,38 @@ pub mod tests {
             ] {
                 assert!(state.attach_session(guest));
                 for cols in [120, 100, 99, 80] {
-                    // Unconditional: the production center path must project
-                    // the current guest at every contract width — a zero-length
-                    // center is a failure here, never a skipped assertion.
                     let center = state.center_projection_for_width(cols);
-                    assert!(
-                        center.len > 0,
-                        "cols={cols} locked={locked}: projection must be visible"
-                    );
-                    // The cells that actually reach the terminal, through the
-                    // same compositor render() prints.
                     let cells = visible_cells(&state.compose_single_row(cols));
-                    assert!(
-                        cells.contains(guest),
-                        "cols={cols} locked={locked}: final cells {cells:?} must project {guest}"
-                    );
-                    assert!(
-                        !cells.contains(other),
-                        "cols={cols} locked={locked}: stale guest {other} in final cells {cells:?}"
-                    );
+                    if locked {
+                        // Unconditional: in Locked mode the production center
+                        // path must project the current guest at every contract
+                        // width.
+                        assert!(
+                            center.len > 0,
+                            "cols={cols} locked={locked}: projection must be visible"
+                        );
+                        assert!(
+                            cells.contains(guest),
+                            "cols={cols} locked={locked}: final cells {cells:?} must project {guest}"
+                        );
+                        assert!(
+                            !cells.contains(other),
+                            "cols={cols} locked={locked}: stale guest {other} in final cells {cells:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            center.len, 0,
+                            "cols={cols} locked={locked}: shortcut mode must omit projection"
+                        );
+                        assert!(
+                            !cells.contains(guest),
+                            "cols={cols} locked={locked}: guest {guest} must not appear in Normal mode: {cells:?}"
+                        );
+                        assert!(
+                            !cells.contains("LIVE") && !cells.contains("HEALTH"),
+                            "cols={cols} locked={locked}: telemetry must not appear in Normal mode: {cells:?}"
+                        );
+                    }
                     assert!(
                         cells.width() <= cols,
                         "cols={cols} locked={locked}: row overflows at {} cells",
@@ -2926,7 +3188,7 @@ pub mod tests {
     }
 
     #[test]
-    fn normal_mode_at_120_cols_keeps_mode_labels_and_sheds_vitals_gracefully() {
+    fn normal_mode_keeps_full_mode_labels_without_telemetry() {
         let ctrl_char = |ch| KeyWithModifier::new(BareKey::Char(ch)).with_ctrl_modifier();
         let switch = |mode| vec![Action::SwitchToMode { input_mode: mode }];
         let keybinds = vec![
@@ -3005,40 +3267,31 @@ pub mod tests {
             r#"{"schema":"vc.generation.v1","running":"4.7.0+gf8debfd6","active":"4.7.0+gf8debfd6","split":false}"#
         ));
 
-        let row_120 = decode_serialized_cells(&state.compose_single_row(120));
-        for label in [
-            "LOCK",
-            "PANE",
-            "TAB",
-            "RESIZE",
-            "MOVE",
-            "SEARCH",
-            "SESSION",
-            "QUIT",
-            "HEALTH",
-            "gf8debfd6",
-        ] {
-            assert!(
-                row_120.contains(label),
-                "120-col Normal row must retain {label:?}: {row_120}"
-            );
-        }
-
-        let row_200 = decode_serialized_cells(&state.compose_single_row(200));
-        for label in [
-            "LOCK",
-            "SESSION",
-            "LIVE",
-            "CPU",
-            "MEM",
-            "DISK",
-            "HEALTH",
-            "4.7.0+gf8debfd6",
-        ] {
-            assert!(
-                row_200.contains(label),
-                "200-col Normal row must retain {label:?}: {row_200}"
-            );
+        for cols in [120, 200] {
+            let row = decode_serialized_cells(&state.compose_single_row(cols));
+            for label in [
+                "LOCK", "PANE", "TAB", "RESIZE", "MOVE", "SEARCH", "SESSION", "QUIT",
+            ] {
+                assert!(
+                    row.contains(label),
+                    "{cols}-col Normal row must retain {label:?}: {row}"
+                );
+            }
+            for forbidden in [
+                "LIVE",
+                "CPU",
+                "MEM",
+                "DISK",
+                "HEALTH",
+                "GEN",
+                "4.7.0+",
+                "gf8debfd6",
+            ] {
+                assert!(
+                    !row.contains(forbidden),
+                    "{cols}-col Normal row must omit {forbidden:?}: {row}"
+                );
+            }
         }
     }
 }

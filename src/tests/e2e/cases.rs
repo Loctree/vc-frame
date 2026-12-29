@@ -585,10 +585,20 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
                 && !floating_hint
                 && (line.contains("LOCK") || line.contains("PANE") || line.contains("TAB"))
                 && (line.contains(" !") || line.contains(" ?"));
+            let shortcut_mode_row = !has_pane_border
+                && !floating_hint
+                && ((line.contains("LOCK")
+                    && (line.contains("PANE")
+                        || line.contains("TAB")
+                        || line.contains("SESSION")))
+                    || (line.contains("PANE") && line.contains("New"))
+                    || (line.contains("TAB") && line.contains("New"))
+                    || (line.contains("TMUX")
+                        && (line.contains("Down") || line.contains("Right"))));
             // Locked mode sometimes paints only the session identity, with
             // no shortcut row and no generation chip yet.
             let bare_identity = trimmed.ends_with(" !") && !has_pane_border;
-            if chip || mode_row || bare_identity {
+            if chip || mode_row || shortcut_mode_row || bare_identity {
                 "STATUS"
             } else {
                 line
@@ -927,6 +937,35 @@ fn snapshot_normalization_collapses_compact_short_sha_status_rows() {
             account_for_races_in_snapshot(pane_line.to_owned()),
             pane_line,
             "pane content must not be treated as STATUS: {pane_line:?}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_normalization_collapses_pure_shortcut_mode_rows_without_generation_chip() {
+    for row in [
+        " ⌃ + g LOCK p PANE t TAB n RESIZE h MOVE s SEARCH o SESSION q QUIT ",
+        " ⌃g  LOCK  ⌃p  PANE  ⌃t  TAB  ⌃o  SESSION ",
+        " ⌃p  PANE  n  New  hjkl  Move  x  Close  f  Fullscreen  w  Floating ",
+        " ⌃t  TAB  n  New  ←→  Move  x  Close ",
+        " ⌃b  TMUX  \"  Down  %  Right ",
+    ] {
+        assert_eq!(
+            account_for_races_in_snapshot(row.to_owned()),
+            "STATUS",
+            "expected pure shortcut mode row to collapse: {row:?}"
+        );
+    }
+
+    for untouched in [
+        "│ LOCK PANE TAB SESSION │",
+        "│ PANE New Move Close │",
+        " (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.",
+    ] {
+        assert_eq!(
+            account_for_races_in_snapshot(untouched.to_owned()),
+            untouched,
+            "non-status line must not collapse to STATUS: {untouched:?}"
         );
     }
 }

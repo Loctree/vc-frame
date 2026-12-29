@@ -241,9 +241,13 @@ keybinds {
         deadline = time.monotonic() + args.timeout
         while time.monotonic() < deadline:
             pump(0.2)
+            if args.initial_mode == 'locked':
+                bottom_ready = all(label in screen.display[-1] for label in ('LIVE', 'CPU', 'MEM', 'DISK', 'HEALTH'))
+            else:
+                bottom_ready = all(label in screen.display[-1] for label in ('LOCK', 'PANE', 'TAB'))
             if (('Launchpad' in screen.display[0] or 'Start here' in screen.display[0])
                     and all(label in screen.display[0] for label in ('Agents', 'Shell', 'Panels', 'Quick cmd'))
-                    and all(label in screen.display[-1] for label in ('LIVE', 'CPU', 'MEM', 'DISK', 'HEALTH'))):
+                    and bottom_ready):
                 pump(2)
                 break
         top, bottom = screen.display[0], screen.display[-1]
@@ -262,7 +266,11 @@ keybinds {
             checks['new_native_target'] = len(frontend_events) == 2 and all(
                 event['session'] == new_session for event in frontend_events)
         checks.update({label: label in top for label in ('Agents', 'Shell', 'Panels', 'Quick cmd')})
-        checks.update({label: label in bottom for label in ('LIVE', 'CPU', 'MEM', 'DISK', 'HEALTH')})
+        if args.initial_mode == 'locked':
+            checks.update({label: label in bottom for label in ('LIVE', 'CPU', 'MEM', 'DISK', 'HEALTH')})
+        else:
+            checks.update({f'shortcut_{label}': label in bottom for label in ('LOCK', 'PANE', 'TAB')})
+            checks.update({f'no_{label}': label not in bottom for label in ('LIVE', 'CPU', 'MEM', 'DISK', 'HEALTH')})
         panes = json.loads(cli('--session', session, 'action', 'list-panes', '--json', '--all'))
         (args.output / 'panes.json').write_text(json.dumps(panes, indent=2))
         tabs_text = cli('--session', session, 'action', 'list-tabs', '--json')
