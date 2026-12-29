@@ -397,6 +397,26 @@ fn chrome_appears_in(snap: &str) -> bool {
         || (snap.contains("LOCK") && snap.contains("PANE"))
 }
 
+fn bottom_status_row_painted_in(snap: &str) -> bool {
+    snap.split('\n')
+        .next_back()
+        .is_some_and(|line| !line.trim().is_empty())
+}
+
+fn top_bar_tab_order_in(snap: &str, expected: &[&str]) -> bool {
+    let Some(top_bar) = snap.lines().next() else {
+        return false;
+    };
+    let mut cursor = 0;
+    for label in expected {
+        let Some(offset) = top_bar[cursor..].find(label) else {
+            return false;
+        };
+        cursor += offset + label.len();
+    }
+    true
+}
+
 fn read_from_channel(
     channel: &Arc<Mutex<ssh2::Channel>>,
     last_snapshot: &Arc<Mutex<String>>,
@@ -574,6 +594,14 @@ impl RemoteTerminal {
     pub fn tab_bar_appears(&self) -> bool {
         let snap = self.last_snapshot.lock().unwrap().clone();
         snap.contains("Tab #1") || snap.contains("Tab#1")
+    }
+    pub fn bottom_status_row_painted(&self) -> bool {
+        let snap = self.last_snapshot.lock().unwrap();
+        bottom_status_row_painted_in(&snap)
+    }
+    pub fn top_bar_tab_order_is(&self, expected: &[&str]) -> bool {
+        let snap = self.last_snapshot.lock().unwrap();
+        top_bar_tab_order_in(&snap, expected)
     }
     pub fn snapshot_contains(&self, text: &str) -> bool {
         self.last_snapshot.lock().unwrap().contains(text)
@@ -1288,6 +1316,35 @@ mod cleanup_contract_tests {
         assert!(layout.contains("plugin location=\"tab-bar\""));
         assert!(layout.contains("plugin location=\"status-bar\""));
         assert!(!layout.contains("session-manager"));
+    }
+
+    #[test]
+    fn bottom_status_row_painted_rejects_blank_final_row() {
+        assert!(!bottom_status_row_painted_in(""));
+        assert!(!bottom_status_row_painted_in("top\nbody\n"));
+        assert!(!bottom_status_row_painted_in("top\nbody\n          "));
+        assert!(bottom_status_row_painted_in(
+            "top\nbody\n ⌃g  LOCK   ⌃p  PANE   ⌃t  TAB "
+        ));
+    }
+
+    #[test]
+    fn top_bar_tab_order_matches_flat_and_powerline_chrome() {
+        let flat = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.   ○ Tab #1  ×   ◉ Tab #3  ×   ○ Tab #2  × \nbody";
+        assert!(top_bar_tab_order_in(flat, &["Tab #1", "Tab #3", "Tab #2"]));
+        assert!(!top_bar_tab_order_in(flat, &["Tab #1", "Tab #2", "Tab #3"]));
+        assert!(!top_bar_tab_order_in(flat, &["Tab #1", "Tab #4"]));
+
+        let powerline = " 𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍.  Tab #3  Tab #1  Tab #2 \nbody";
+        assert!(top_bar_tab_order_in(
+            powerline,
+            &["Tab #3", "Tab #1", "Tab #2"]
+        ));
+        assert!(!top_bar_tab_order_in(
+            powerline,
+            &["Tab #1", "Tab #3", "Tab #2"]
+        ));
+        assert!(!top_bar_tab_order_in("", &["Tab #1"]));
     }
 
     #[test]

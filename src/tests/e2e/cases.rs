@@ -593,6 +593,21 @@ fn account_for_races_in_snapshot(snapshot: String) -> String {
                         || line.contains("SESSION")))
                     || (line.contains("PANE") && line.contains("New"))
                     || (line.contains("TAB") && line.contains("New"))
+                    || (line.contains("SEARCH")
+                        && (line.contains("Scroll")
+                            || line.contains("Search")
+                            || line.contains("Select")
+                            || line.contains("SEARCHING")
+                            || line.contains("ENTERING SEARCH")))
+                    || (line.contains("RESIZE")
+                        && (line.contains("Increase") || line.contains("Decrease")))
+                    || (line.contains("MOVE") && line.contains("Move"))
+                    || (line.contains("SESSION")
+                        && (line.contains("Detach")
+                            || line.contains("Manager")
+                            || line.contains("Session")))
+                    || line.contains("RENAMING PANE")
+                    || line.contains("RENAMING TAB")
                     || (line.contains("TMUX")
                         && (line.contains("Down") || line.contains("Right"))));
             // Locked mode sometimes paints only the session identity, with
@@ -949,6 +964,14 @@ fn snapshot_normalization_collapses_pure_shortcut_mode_rows_without_generation_c
         " ⌃p  PANE  n  New  hjkl  Move  x  Close  f  Fullscreen  w  Floating ",
         " ⌃t  TAB  n  New  ←→  Move  x  Close ",
         " ⌃b  TMUX  \"  Down  %  Right ",
+        " ⌃s  SEARCH     s  Search  ↓↑  Scroll  PgDn|PgUp  Scroll  d|u  Scroll  e  Edit  ENTER  Select",
+        " ⌃s  ENTERING SEARCH TERM     ENTER  Done  ESC  Cancel",
+        " ⌃s  SEARCHING     n  Down  p  Up  c  Case",
+        " ⌃n  RESIZE     hjkl  Increase  HJKL  Decrease  ENTER  Select",
+        " ⌃h  MOVE     hjkl  Move  ENTER  Back",
+        " ⌃o  SESSION     d  Detach  w  Manager  q  Quit",
+        " ⌃p  RENAMING PANE     ENTER  Done",
+        " ⌃t  RENAMING TAB     ENTER  Done",
     ] {
         assert_eq!(
             account_for_races_in_snapshot(row.to_owned()),
@@ -960,6 +983,7 @@ fn snapshot_normalization_collapses_pure_shortcut_mode_rows_without_generation_c
     for untouched in [
         "│ LOCK PANE TAB SESSION │",
         "│ PANE New Move Close │",
+        "│ SEARCH Scroll Search Select │",
         " (FLOATING PANES VISIBLE): Press Ctrl p, <w> to hide.",
     ] {
         assert_eq!(
