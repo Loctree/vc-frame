@@ -912,6 +912,10 @@ fn request_permission(env: &PluginEnv, permissions: Vec<PermissionType>) -> Resu
         || PermissionCache::from_path_or_default(None)
             .check_permissions(env.plugin.location.to_string(), &permissions)
     {
+        env.permissions
+            .lock()
+            .unwrap()
+            .replace(HashSet::from_iter(permissions.clone()));
         return env
             .senders
             .send_to_plugin(PluginInstruction::PermissionRequestResult(

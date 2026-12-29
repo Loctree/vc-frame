@@ -4067,7 +4067,10 @@ impl WasmBridge {
                                             .with_context(err_context)
                                         {
                                             Ok(event_type) => {
-                                                if !subs.contains(&event_type) {
+                                                if !subs.contains(&event_type)
+                                                    && event_type
+                                                        != EventType::PermissionRequestResult
+                                                {
                                                     continue;
                                                 }
                                                 let mut running_plugin =
@@ -4494,6 +4497,66 @@ impl WasmBridge {
                 },
             };
         }
+    }
+    /// Actor handler for `PermissionRequestResult`. Auto-grants (and cached
+    /// grants) sent during `load()` can race ahead of publication into
+    /// `plugin_map`; flushing cached events there would wipe deferred
+    /// subscription effects and `loading_plugins` before publication.
+    pub fn handle_permission_request_result(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: Option<ClientId>,
+        permissions: Vec<PermissionType>,
+        status: PermissionStatus,
+        cache_path: Option<PathBuf>,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        let waiting_for_permission = self
+            .plugin_ids_waiting_for_permission_request
+            .contains(&plugin_id);
+        let pending_load = self.subscription_effects_must_wait_for_publication(plugin_id);
+        let running_plugin_missing = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin_id, client_id)
+            .is_none();
+        if pending_load && (!waiting_for_permission || running_plugin_missing) {
+            self.plugin_ids_waiting_for_permission_request
+                .remove(&plugin_id);
+            let cached_events = self
+                .cached_events_for_pending_plugins
+                .entry(plugin_id)
+                .or_default();
+            if cached_events.len() >= MAX_CACHED_EVENTS_PER_PENDING_PLUGIN {
+                cached_events.remove(0);
+            }
+            cached_events.push(EventOrPipeMessage::Event(Box::new(
+                Event::PermissionRequestResult(status),
+            )));
+            return Ok(());
+        } else if running_plugin_missing {
+            // Neither published nor loading (already unloaded/cancelled): clear
+            // waiting state without leaving a zombie key in the pending cache.
+            self.plugin_ids_waiting_for_permission_request
+                .remove(&plugin_id);
+            return Ok(());
+        }
+
+        if let Err(e) =
+            self.cache_plugin_permissions(plugin_id, client_id, permissions, status, cache_path)
+        {
+            log::error!("{}", e);
+        }
+
+        let updates = vec![(
+            Some(plugin_id),
+            client_id,
+            Event::PermissionRequestResult(status),
+        )];
+        self.update_plugins(updates, shutdown_sender.clone())?;
+        let done_receiving_permissions = true;
+        self.apply_cached_events(vec![plugin_id], done_receiving_permissions, shutdown_sender)
     }
     pub fn cache_plugin_permissions(
         &mut self,
@@ -8686,6 +8749,170 @@ mod layout_plugin_transaction_tests {
         assert!(
             keybinds.contains(&(Some(authority), Some(7))),
             "the plugin never received its InitialKeybinds: {keybinds:?}"
+        );
+    }
+
+    /// Built-in auto-grants emitted inside `load()` can reach the plugin actor
+    /// before publication into `plugin_map`. Handling them must buffer the
+    /// result without wiping deferred subscriptions, cached events, or
+    /// `loading_plugins`, so post-publication `ApplyCachedEvents` delivers
+    /// both `InitialKeybinds` and `PermissionRequestResult`.
+    #[test]
+    fn permission_request_result_during_load_waits_for_publication() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (senders, plugin_rx, screen_rx) = capturing_senders();
+        let (mut bridge, transaction_id, ids, authority) =
+            real_activation_bridge_with(&dirs, senders, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let gate = Arc::new(LayoutPluginLoadTestGate::new());
+        bridge.layout_plugin_test_hooks.before_publish_gate = Some(gate.clone());
+        let tracker = bridge.layout_plugin_reservations[&transaction_id]
+            .tracker
+            .clone();
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Activate,
+                ids.clone(),
+            )
+            .unwrap();
+        gate.entered.wait(); // load finished; not yet published into plugin_map
+
+        // Simulate the built-in auto-grant arriving BEFORE PluginSubscribedToEvents
+        // and BEFORE publication into plugin_map.
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                vec![PermissionType::RunCommands],
+                PermissionStatus::Granted,
+                None,
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+        let subscriptions = drain_subscription_messages(&plugin_rx);
+        assert!(
+            subscriptions
+                .iter()
+                .any(|(plugin_id, client_id, events)| *plugin_id == authority
+                    && *client_id == 7
+                    && events.contains(&EventType::InitialKeybinds)),
+            "the plugin's load must have subscribed: {subscriptions:?}"
+        );
+        for (plugin_id, client_id, events) in subscriptions {
+            actor_handles_subscription(&mut bridge, plugin_id, client_id, events);
+        }
+
+        assert!(
+            bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin(authority, Some(7))
+                .is_none()
+        );
+        assert!(
+            bridge
+                .deferred_subscription_effects
+                .contains(&(authority, 7)),
+            "early PermissionRequestResult must not wipe deferred_subscription_effects"
+        );
+        assert!(
+            bridge
+                .cached_events_for_pending_plugins
+                .get(&authority)
+                .is_some_and(|events| events.iter().any(|entry| matches!(
+                    entry,
+                    EventOrPipeMessage::Event(event)
+                        if matches!(
+                            event.as_ref(),
+                            Event::PermissionRequestResult(PermissionStatus::Granted)
+                        )
+                ))),
+            "early PermissionRequestResult must stay buffered for post-publication replay"
+        );
+        assert!(
+            bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority),
+            "early PermissionRequestResult must not clear loading_plugins before publication"
+        );
+
+        gate.release.wait();
+        assert!(tracker.wait_for_idle(Duration::from_secs(60)));
+        assert!(
+            bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin(authority, Some(7))
+                .is_some()
+        );
+        // Drain pre-replay Screen messages so PluginBytes proves replay ran.
+        let _ = screen_rx.try_iter().count();
+
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx)
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        bridge
+            .plugin_executor
+            .execute_for_plugin(authority, move |_, _, _, _, _| {
+                done_tx.send(()).unwrap();
+            });
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let screen_events: Vec<_> = screen_rx.try_iter().collect();
+        let background_updated = screen_events.iter().any(|(instruction, _)| {
+            matches!(
+                instruction,
+                ScreenInstruction::UpdateBackgroundPluginSubscriptions(plugin_id, 7, _)
+                    if *plugin_id == authority
+            )
+        });
+        let rendered_permission_result = screen_events
+            .iter()
+            .any(|(instruction, _)| matches!(instruction, ScreenInstruction::PluginBytes(_)));
+        let keybinds = initial_keybind_updates(&plugin_rx);
+
+        assert!(
+            !bridge
+                .deferred_subscription_effects
+                .contains(&(authority, 7))
+        );
+        assert!(
+            !bridge
+                .cached_events_for_pending_plugins
+                .contains_key(&authority)
+        );
+        assert!(
+            !bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority)
+        );
+
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Compensate {
+                    reason: "test cleanup".to_owned(),
+                },
+                ids,
+            )
+            .unwrap();
+        assert!(
+            background_updated,
+            "Screen never learned the background plugin's subscriptions"
+        );
+        assert!(
+            keybinds.contains(&(Some(authority), Some(7))),
+            "the plugin never received its InitialKeybinds: {keybinds:?}"
+        );
+        assert!(
+            rendered_permission_result,
+            "the plugin never received/rendered its buffered PermissionRequestResult"
         );
     }
 
