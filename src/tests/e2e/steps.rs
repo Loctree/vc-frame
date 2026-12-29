@@ -49,7 +49,8 @@ pub fn check_third_tab_moved_left() -> Step {
         name: "Check third tab is in the middle",
         instruction: |remote_terminal: RemoteTerminal| -> bool {
             remote_terminal.status_bar_appears()
-                && remote_terminal.snapshot_contains("Tab #1  Tab #3  Tab #2")
+                && remote_terminal.bottom_status_row_painted()
+                && remote_terminal.top_bar_tab_order_is(&["Tab #1", "Tab #3", "Tab #2"])
         },
     }
 }
@@ -126,7 +127,8 @@ pub fn check_third_tab_moved_to_beginning() -> Step {
         name: "Check third tab moved to beginning",
         instruction: |remote_terminal: RemoteTerminal| -> bool {
             remote_terminal.status_bar_appears()
-                && remote_terminal.snapshot_contains("Tab #3  Tab #1  Tab #2")
+                && remote_terminal.bottom_status_row_painted()
+                && remote_terminal.top_bar_tab_order_is(&["Tab #3", "Tab #1", "Tab #2"])
         },
     }
 }
@@ -136,7 +138,8 @@ pub fn check_third_tab_is_left_wrapped() -> Step {
         name: "Check third tab is in last position",
         instruction: |remote_terminal: RemoteTerminal| -> bool {
             remote_terminal.status_bar_appears()
-                && remote_terminal.snapshot_contains("Tab #2  Tab #1  Tab #3")
+                && remote_terminal.bottom_status_row_painted()
+                && remote_terminal.top_bar_tab_order_is(&["Tab #2", "Tab #1", "Tab #3"])
         },
     }
 }
@@ -146,7 +149,8 @@ pub fn check_third_tab_is_right_wrapped() -> Step {
         name: "Check third tab is in last position",
         instruction: |remote_terminal: RemoteTerminal| -> bool {
             remote_terminal.status_bar_appears()
-                && remote_terminal.snapshot_contains("Tab #3  Tab #2  Tab #1")
+                && remote_terminal.bottom_status_row_painted()
+                && remote_terminal.top_bar_tab_order_is(&["Tab #3", "Tab #2", "Tab #1"])
         },
     }
 }

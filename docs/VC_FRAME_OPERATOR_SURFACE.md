@@ -104,10 +104,15 @@ arbitrarily positioned user panes. VOC's internal dialogs and empty-workspace
 onboarding are owned by the sibling Vibecrafted dashboard. Standalone CLI
 first-run onboarding is `vc-frame onboard` / `vc-frame onboard --web`.
 
-The status bar shows resource usage in both Normal and Locked modes. Action
-modes reserve half the row for shortcuts. As space narrows the bar drops the
-center label, then CPU and memory before free disk space. The health verdict
-still uses the full sample. A two-cell gap separates shortcuts from status.
+The status bar enforces a strict two-mode contract: Locked mode gives host
+monitors (`LIVE`, `CPU`, `MEM`, `DISK`, `HEALTH`, generation) priority on the
+right (with the optional center guest projection shown only while full monitors
+fit without shedding). As space narrows, Locked mode sheds the center label,
+then CPU and memory before free disk space; the health verdict still uses the
+full sample, and a two-cell gap separates hints from status. Every unlocked
+shortcut mode (`Normal`, `Pane`, `Tab`, `Resize`, `Move`, `Scroll`, `Search`,
+`Session`, etc.) hands 100% of the bar width to its shortcuts with no telemetry
+monitors, generation chip, or center guest projection.
 
 `LIVE` has a bounded background-cost contract. The server derives the count
 once from the session snapshot it already owns and sends a small scalar message

@@ -1713,26 +1713,12 @@ pub(crate) fn plugin_thread_main(params: PluginThreadParams) -> Result<()> {
                 status,
                 cache_path,
             ) => {
-                if let Err(e) = wasm_bridge.cache_plugin_permissions(
+                wasm_bridge.handle_permission_request_result(
                     plugin_id,
                     client_id,
                     permissions,
                     status,
                     cache_path,
-                ) {
-                    log::error!("{}", e);
-                }
-
-                let updates = vec![(
-                    Some(plugin_id),
-                    client_id,
-                    Event::PermissionRequestResult(status),
-                )];
-                wasm_bridge.update_plugins(updates, shutdown_send.clone())?;
-                let done_receiving_permissions = true;
-                wasm_bridge.apply_cached_events(
-                    vec![plugin_id],
-                    done_receiving_permissions,
                     shutdown_send.clone(),
                 )?;
             },
