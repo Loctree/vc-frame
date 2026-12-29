@@ -200,6 +200,110 @@ static SESSION_METADATA_WRITE_INTERVAL_MS: u64 = 1000;
 static DEFAULT_SERIALIZATION_INTERVAL: u64 = 60000;
 static REPAINT_DELAY_MS: u64 = 10;
 static HELP_TEXT_DEBOUNCE_DURATION: u64 = 5000;
+const CHILD_EXIT_POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
+
+async fn read_pipe_and_close<R: tokio::io::AsyncRead + Unpin>(
+    mut pipe: Option<R>,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = Vec::new();
+    if let Some(mut reader) = pipe.take() {
+        let result = reader.read_to_end(&mut buffer).await;
+        // Close the pipe FD immediately on EOF or error instead of holding it
+        // open until child exit reaping completes.
+        drop(reader);
+        result?;
+    }
+    Ok(buffer)
+}
+
+async fn wait_for_child_exit(
+    child: &mut tokio::process::Child,
+    pipes_closed: &tokio::sync::Notify,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+
+    let mut poll_interval = tokio::time::interval(CHILD_EXIT_POLL_FALLBACK_INTERVAL);
+    poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so we wait one full interval after try_wait().
+    poll_interval.tick().await;
+
+    let mut pipes_closed_observed = false;
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                return status;
+            },
+            _ = pipes_closed.notified(), if !pipes_closed_observed => {
+                pipes_closed_observed = true;
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+            },
+            _ = poll_interval.tick() => {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+            },
+        }
+    }
+}
+
+async fn execute_background_command(
+    command: &str,
+    args: &[String],
+    env_variables: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> std::io::Result<std::process::Output> {
+    let mut child = tokio::process::Command::new(command)
+        .args(args)
+        .envs(env_variables)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let pipes_closed = tokio::sync::Notify::new();
+    let remaining_pipes = std::sync::atomic::AtomicU8::new(2);
+
+    let read_stdout = async {
+        let result = read_pipe_and_close(stdout).await;
+        if remaining_pipes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            pipes_closed.notify_one();
+        }
+        result
+    };
+    let read_stderr = async {
+        let result = read_pipe_and_close(stderr).await;
+        if remaining_pipes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            pipes_closed.notify_one();
+        }
+        result
+    };
+
+    let (status_res, stdout_res, stderr_res) = tokio::join!(
+        wait_for_child_exit(&mut child, &pipes_closed),
+        read_stdout,
+        read_stderr,
+    );
+
+    let status = status_res?;
+    let stdout = stdout_res?;
+    let stderr = stderr_res?;
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 #[derive(Clone)]
 pub struct SessionScanState {
@@ -550,15 +654,8 @@ pub(crate) fn background_jobs_main(
                 runtime.spawn({
                     let senders = bus.senders.clone();
                     async move {
-                        let output = tokio::process::Command::new(&command)
-                            .args(&args)
-                            .envs(env_variables)
-                            .current_dir(cwd)
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::piped())
-                            .stderr(std::process::Stdio::piped())
-                            .output()
-                            .await;
+                        let output =
+                            execute_background_command(&command, &args, &env_variables, &cwd).await;
                         match output {
                             Ok(output) => {
                                 let stdout = output.stdout.to_vec();
@@ -2790,5 +2887,113 @@ mod tests {
             metadata.path(),
         );
         assert_eq!(live[session].rail_order, 1);
+    }
+
+    #[tokio::test]
+    async fn execute_background_command_captures_output_and_exit_status() {
+        let cwd = tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("VC_BG_TEST_VALUE".to_owned(), "hello-bg".to_owned());
+        let args = vec![
+            "-c".to_owned(),
+            "printf '%s' \"$VC_BG_TEST_VALUE\"; printf 'err-line' >&2; exit 7".to_owned(),
+        ];
+
+        let output = execute_background_command("/bin/sh", &args, &env, cwd.path())
+            .await
+            .expect("command should run");
+
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"hello-bg");
+        assert_eq!(output.stderr, b"err-line");
+    }
+
+    #[tokio::test]
+    async fn execute_background_command_drains_large_streams_without_deadlock() {
+        let cwd = tempdir().unwrap();
+        let env = BTreeMap::new();
+        let args = vec![
+            "-c".to_owned(),
+            "yes 0123456789abcdef | head -n 16384; yes fedcba9876543210 | head -n 16384 >&2"
+                .to_owned(),
+        ];
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            execute_background_command("/bin/sh", &args, &env, cwd.path()),
+        )
+        .await
+        .expect("large output command must not deadlock")
+        .expect("command should succeed");
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 16384 * 17);
+        assert_eq!(output.stderr.len(), 16384 * 17);
+    }
+
+    #[tokio::test]
+    async fn execute_background_command_reports_spawn_error() {
+        let cwd = tempdir().unwrap();
+        let env = BTreeMap::new();
+        let err = execute_background_command(
+            "/nonexistent/vc-frame-missing-command",
+            &[],
+            &env,
+            cwd.path(),
+        )
+        .await
+        .expect_err("missing executable must error");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn execute_background_command_reaps_child_that_closes_stdio_before_exit() {
+        let cwd = tempdir().unwrap();
+        let env = BTreeMap::new();
+        let args = vec![
+            "-c".to_owned(),
+            "printf 'done'; exec 1>&- 2>&-; sleep 0.3; exit 3".to_owned(),
+        ];
+
+        let started = Instant::now();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_background_command("/bin/sh", &args, &env, cwd.path()),
+        )
+        .await
+        .expect("command closing stdio early must still be reaped")
+        .expect("command should run");
+
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"done");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn wait_for_child_exit_reaps_after_pipe_eof_notification() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn child");
+
+        let pipes_closed = tokio::sync::Notify::new();
+        pipes_closed.notify_one();
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_child_exit(&mut child, &pipes_closed),
+        )
+        .await
+        .expect("wait_for_child_exit must not hang")
+        .expect("wait_for_child_exit should reap child");
+
+        assert!(status.success());
+        // Already reaped by wait_for_child_exit (no zombie left behind).
+        assert!(child.id().is_none());
     }
 }

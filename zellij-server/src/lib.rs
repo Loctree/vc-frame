@@ -780,11 +780,28 @@ impl SessionState {
     }
 }
 
+#[cfg(unix)]
+fn unblock_server_signals() {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal, sigprocmask};
+
+    // GUI launchers may spawn vc-frame with SIGCHLD/SIGINT/SIGTERM blocked in
+    // the inherited signal mask. Unblock them before daemonizing or starting
+    // Tokio so child reaping and graceful shutdown work reliably.
+    let mut mask = SigSet::empty();
+    mask.add(Signal::SIGCHLD);
+    mask.add(Signal::SIGINT);
+    mask.add(Signal::SIGTERM);
+    if let Err(err) = sigprocmask(SigmaskHow::SIG_UNBLOCK, Some(&mask), None) {
+        log::warn!("failed to unblock server signals (SIGCHLD/SIGINT/SIGTERM): {err}");
+    }
+}
+
 pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
     info!("Starting vc-frame server!");
 
     #[cfg(unix)]
     {
+        unblock_server_signals();
         use nix::sys::stat::{Mode, umask};
         // preserve the current umask: read current value by setting to another mode, and then restoring it
         let current_umask = umask(Mode::all());
@@ -2897,5 +2914,50 @@ mod session_state_tests {
             Some(handle),
             Instant::now() + Duration::from_secs(1),
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unblock_server_signals_clears_blocked_sigchld_sigint_and_sigterm() {
+        use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
+
+        struct SignalMaskGuard(SigSet);
+        impl Drop for SignalMaskGuard {
+            fn drop(&mut self) {
+                let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&self.0), None);
+            }
+        }
+
+        let mut to_block = SigSet::empty();
+        to_block.add(Signal::SIGCHLD);
+        to_block.add(Signal::SIGINT);
+        to_block.add(Signal::SIGTERM);
+        to_block.add(Signal::SIGUSR2);
+
+        let mut original = SigSet::empty();
+        pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&to_block), Some(&mut original))
+            .expect("block test signals");
+        let _restore = SignalMaskGuard(original);
+
+        let mut before = SigSet::empty();
+        pthread_sigmask(SigmaskHow::SIG_BLOCK, None, Some(&mut before))
+            .expect("read signal mask before unblock");
+        assert!(before.contains(Signal::SIGCHLD));
+        assert!(before.contains(Signal::SIGINT));
+        assert!(before.contains(Signal::SIGTERM));
+        assert!(before.contains(Signal::SIGUSR2));
+
+        unblock_server_signals();
+
+        let mut after = SigSet::empty();
+        pthread_sigmask(SigmaskHow::SIG_BLOCK, None, Some(&mut after))
+            .expect("read signal mask after unblock");
+        assert!(!after.contains(Signal::SIGCHLD));
+        assert!(!after.contains(Signal::SIGINT));
+        assert!(!after.contains(Signal::SIGTERM));
+        assert!(
+            after.contains(Signal::SIGUSR2),
+            "unrelated blocked signals must remain untouched"
+        );
     }
 }
