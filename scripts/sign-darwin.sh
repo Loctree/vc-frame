@@ -28,7 +28,7 @@ if [[ -z "$identity" ]]; then
   developer_ids=()
   while IFS= read -r candidate; do
     [[ -z "$candidate" ]] || developer_ids+=("$candidate")
-  done < <(printf '%s\n' "$identities" | awk '/"Developer ID Application:/ {print $2}')
+  done < <(printf '%s\n' "$identities" | awk '/"Developer ID Application:/ && !seen[$2]++ {print $2}')
   case "${#developer_ids[@]}" in
     0) identity=- ;;
     1) identity="${developer_ids[0]}" ;;

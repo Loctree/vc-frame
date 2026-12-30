@@ -134,15 +134,21 @@ struct ProductionInstallHooks<'a> {
 #[cfg(unix)]
 impl InstallHooks for ProductionInstallHooks<'_> {
     fn prepare_staged(&mut self, staged: &Path) -> anyhow::Result<()> {
-        // On macOS (Apple Silicon especially), `cargo build --release` with
-        // `strip = true` produces a stripped, ad-hoc linker-signed Mach-O.
-        // codesign may replace its input inode, so it works only inside the
-        // private staging directory. The installer adopts that resulting inode
-        // through the retained directory descriptor before verification.
         #[cfg(target_os = "macos")]
         {
+            // sign-darwin.sh signs the staged Mach-O with Developer ID when
+            // available (ad-hoc otherwise), setting io.vetcoders.vc-frame and
+            // enabling the hardened runtime. Signing may replace the inode,
+            // so keep it inside the private staging directory to leave live
+            // servers undisturbed. The installer adopts the inode before verification.
+            let signer = crate::project_root().join("scripts/sign-darwin.sh");
+            anyhow::ensure!(
+                signer.is_file(),
+                "failed to sign staged vc-frame binary: darwin signing script not found: {}",
+                signer.display()
+            );
             let shell = self.shell;
-            cmd!(shell, "/usr/bin/codesign --force --sign - {staged}")
+            cmd!(shell, "/bin/bash {signer} {staged}")
                 .run()
                 .context("failed to sign staged vc-frame binary")?;
         }
@@ -1863,6 +1869,9 @@ mod install_tests {
         )
         .expect("copy real Mach-O test executable");
         let shell = Shell::new().expect("create shell");
+        // Keep unit tests offline and deterministic while still exercising
+        // scripts/sign-darwin.sh's identifier + hardened-runtime flags.
+        shell.set_var("VC_SIGNING_IDENTITY", "-");
 
         install_binary(&shell, &source, &destination)
             .expect("sign and install real Mach-O executable");
@@ -1873,6 +1882,56 @@ mod install_tests {
             .status()
             .expect("run codesign verification");
         assert!(verification.success());
+
+        let metadata = std::process::Command::new("/usr/bin/codesign")
+            .args(["--display", "--verbose=2"])
+            .arg(&destination)
+            .output()
+            .expect("inspect codesign metadata");
+        assert!(metadata.status.success());
+        let display = String::from_utf8_lossy(&metadata.stderr);
+        assert!(
+            display.contains("Identifier=io.vetcoders.vc-frame"),
+            "expected scripts/sign-darwin.sh bundle identifier, got:\n{display}"
+        );
+        assert!(
+            display.contains("Runtime Version=") && display.contains("runtime)"),
+            "expected hardened runtime flag from scripts/sign-darwin.sh, got:\n{display}"
+        );
+
+        assert!(staged_entries(&directory).is_empty());
+        std::fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_real_macho_sign_failure_leaves_existing_destination_untouched() {
+        let directory = test_directory();
+        let source = directory.join("vc-frame-source");
+        let destination = directory.join("vc-frame");
+        std::fs::copy(
+            std::env::current_exe().expect("current test executable"),
+            &source,
+        )
+        .expect("copy real Mach-O test executable");
+        std::fs::write(&destination, b"previous binary").expect("seed destination");
+        let shell = Shell::new().expect("create shell");
+        shell.set_var(
+            "VC_SIGNING_IDENTITY",
+            "nonexistent-vc-frame-signing-identity-for-test",
+        );
+
+        let error = install_binary(&shell, &source, &destination)
+            .expect_err("invalid VC_SIGNING_IDENTITY must fail closed via sign-darwin.sh");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("failed to sign staged vc-frame binary"),
+            "unexpected error: {rendered}"
+        );
+        assert_eq!(
+            std::fs::read(&destination).expect("read untouched destination"),
+            b"previous binary"
+        );
         assert!(staged_entries(&directory).is_empty());
         std::fs::remove_dir_all(directory).expect("remove test directory");
     }

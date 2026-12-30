@@ -109,6 +109,29 @@ class DarwinSigningTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.recorded('codesign'), [])
 
+    def test_duplicate_identical_developer_id_hashes_are_deduplicated(self) -> None:
+        duplicated = (
+            '1) ABC123 "Developer ID Application: Fixture"\n'
+            '2) ABC123 "Developer ID Application: Fixture"\n'
+            '3) ABC123 "Developer ID Application: Fixture"'
+        )
+        result = self.run_script('--require-developer-id', MOCK_IDENTITIES=duplicated)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sign = self.recorded('codesign')[0]
+        self.assertEqual(sign[sign.index('--sign') + 1], 'ABC123')
+        self.assertIn('--timestamp', sign)
+
+        self.calls.unlink(missing_ok=True)
+        mixed = (
+            '1) A "Developer ID Application: A"\n'
+            '2) A "Developer ID Application: A"\n'
+            '3) B "Developer ID Application: B"'
+        )
+        mixed_result = self.run_script('--require-developer-id', MOCK_IDENTITIES=mixed)
+        self.assertNotEqual(mixed_result.returncode, 0)
+        self.assertIn('multiple Developer ID identities', mixed_result.stderr)
+        self.assertEqual(self.recorded('codesign'), [])
+
     def test_explicit_identity_or_verification_failure_is_not_downgraded(self) -> None:
         for env in [dict(SIGN_EXIT='1'), dict(VERIFY_EXIT='1'), dict(MOCK_AUTHORITY='Authority=Apple Distribution: Fixture')]:
             with self.subTest(env=env):
