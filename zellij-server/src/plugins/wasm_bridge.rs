@@ -7,6 +7,7 @@ use super::{
     PluginPaneId,
 };
 use crate::global_async_runtime::get_tokio_runtime;
+use crate::plugins::pinned_executor::RejectedPluginJob;
 use crate::plugins::pipes::{
     PendingPipes, PipeStateChange, apply_pipe_message_to_plugin, pipes_to_block_or_unblock,
 };
@@ -31,7 +32,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -840,6 +841,37 @@ struct LayoutPluginCleanupDebt {
 /// crash-looping load must not retain unbounded broadcast history.
 const MAX_CACHED_EVENTS_PER_PENDING_PLUGIN: usize = 4096;
 
+#[derive(Clone, Debug)]
+struct DeferredPermissionRequestResult {
+    client_id: Option<ClientId>,
+    permissions: Vec<PermissionType>,
+    status: PermissionStatus,
+    cache_path: Option<PathBuf>,
+    persisted_to_cache: bool,
+}
+
+/// Balance each non-layout publication mark even if the download is cancelled,
+/// the executor drops the job, or loading unwinds.
+#[must_use]
+struct AwaitingPublicationGuard {
+    senders: ThreadSenders,
+    plugin_id: PluginId,
+    disarmed: Arc<AtomicBool>,
+}
+
+impl Drop for AwaitingPublicationGuard {
+    fn drop(&mut self) {
+        if !self.disarmed.load(Ordering::SeqCst) {
+            let _ = self
+                .senders
+                .send_to_plugin(PluginInstruction::ApplyCachedEvents {
+                    plugin_ids: vec![self.plugin_id],
+                    done_receiving_permissions: false,
+                });
+        }
+    }
+}
+
 pub struct WasmBridge {
     connected_clients: Arc<Mutex<Vec<ClientId>>>,
     senders: ThreadSenders,
@@ -849,6 +881,10 @@ pub struct WasmBridge {
     event_diagnostics: Arc<PluginEventDiagnostics>,
     next_plugin_id: PluginId,
     plugin_ids_waiting_for_permission_request: HashSet<PluginId>,
+    // Count outstanding load completions separately: a published plugin can still
+    // be waiting for an interactive permission prompt, and client loads can overlap.
+    plugin_ids_awaiting_publication: HashMap<PluginId, usize>,
+    deferred_permission_results: HashMap<PluginId, Vec<DeferredPermissionRequestResult>>,
     // Exact plugin/client targets parked by Screen's chrome lifecycle. Heavy
     // state payloads never cross into these WASM instances while hidden.
     parked_chrome_plugin_clients: HashSet<(PluginId, ClientId)>,
@@ -916,6 +952,8 @@ pub struct WasmBridge {
     rejected_layout_plugin_releases: HashSet<LayoutTransactionId>,
     #[cfg(test)]
     plugin_instance_starts: Vec<(PluginId, ClientId)>,
+    #[cfg(test)]
+    permission_result_dispatches: Vec<(PluginId, ClientId, PermissionStatus)>,
 }
 
 pub struct WasmBridgeOptions {
@@ -1041,6 +1079,8 @@ impl WasmBridge {
             next_plugin_id: 0,
             cached_events_for_pending_plugins: HashMap::new(),
             plugin_ids_waiting_for_permission_request: HashSet::new(),
+            plugin_ids_awaiting_publication: HashMap::new(),
+            deferred_permission_results: HashMap::new(),
             parked_chrome_plugin_clients: HashSet::new(),
             latest_live_runs_payload: None,
             cached_resizes_for_pending_plugins: HashMap::new(),
@@ -1081,6 +1121,8 @@ impl WasmBridge {
             rejected_layout_plugin_releases: HashSet::new(),
             #[cfg(test)]
             plugin_instance_starts: Vec::new(),
+            #[cfg(test)]
+            permission_result_dispatches: Vec::new(),
         }
     }
 
@@ -1738,6 +1780,8 @@ impl WasmBridge {
             ));
         }
 
+        self.plugin_ids_awaiting_publication.remove(&plugin_id);
+        self.deferred_permission_results.remove(&plugin_id);
         self.cached_events_for_pending_plugins.remove(&plugin_id);
         self.cached_resizes_for_pending_plugins.remove(&plugin_id);
         self.cached_worker_messages.remove(&plugin_id);
@@ -1885,6 +1929,7 @@ impl WasmBridge {
                 .insert(plugin.plugin_id, (plugin.size.rows, plugin.size.cols));
             self.loading_plugins
                 .insert((plugin.plugin_id, plugin.run_plugin.clone()));
+            self.mark_plugin_awaiting_publication(plugin.plugin_id);
             let loading_indication = LoadingIndication::new(plugin.run_plugin.location.to_string());
             self.start_plugin_loading_indication(&[plugin.plugin_id], &loading_indication);
 
@@ -2387,6 +2432,8 @@ impl WasmBridge {
                 );
 
                 if needs_download {
+                    let (awaiting_publication_guard, _disarmed) =
+                        self.begin_awaiting_publication(plugin_id);
                     let downloader = self.downloader.clone();
                     get_tokio_runtime().spawn(async move {
                         let _ = senders.send_to_background_jobs(
@@ -2424,6 +2471,7 @@ impl WasmBridge {
                                   connected_clients: Arc<Mutex<Vec<ClientId>>>,
                                   plugin_cache: PluginCache,
                                   engine| {
+                                let _awaiting_publication_guard = awaiting_publication_guard;
                                 match load_and_publish_plugin(
                                     PluginLoader::new(
                                         skip_cache,
@@ -2452,12 +2500,6 @@ impl WasmBridge {
                                         Some(client_id),
                                     ),
                                 }
-
-                                let _ =
-                                    senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
-                                        plugin_ids: vec![plugin_id],
-                                        done_receiving_permissions: false,
-                                    });
                             },
                         );
                     });
@@ -2466,13 +2508,16 @@ impl WasmBridge {
                         .send_to_background_jobs(BackgroundJob::AnimatePluginLoading(plugin_id));
                     let mut loading_indication = LoadingIndication::new(plugin_name.clone());
 
-                    self.plugin_executor.execute_plugin_load(
+                    let (awaiting_publication_guard, disarmed) =
+                        self.begin_awaiting_publication(plugin_id);
+                    let result = plugin_executor.try_execute_plugin_load_or_return(
                         plugin_id,
                         move |senders,
                               plugin_map,
                               connected_clients,
                               plugin_cache: PluginCache,
                               engine: Engine| {
+                            let _awaiting_publication_guard = awaiting_publication_guard;
                             match load_and_publish_plugin(
                                 PluginLoader::new(
                                     skip_cache,
@@ -2501,13 +2546,11 @@ impl WasmBridge {
                                     Some(client_id),
                                 ),
                             }
-
-                            let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
-                                plugin_ids: vec![plugin_id],
-                                done_receiving_permissions: false,
-                            });
                         },
                     );
+                    if let Err(rejected) = result {
+                        self.rollback_rejected_load(plugin_id, &disarmed, rejected);
+                    }
                 }
 
                 self.next_plugin_id += 1;
@@ -2603,18 +2646,6 @@ impl WasmBridge {
             return Ok(());
         };
 
-        let (rows, columns) = self.size_of_plugin_id(plugin_id).unwrap_or((0, 0));
-        self.cached_events_for_pending_plugins
-            .insert(plugin_id, vec![]);
-        self.cached_resizes_for_pending_plugins
-            .insert(plugin_id, (rows, columns));
-
-        let mut loading_indication = LoadingIndication::new(run_plugin.location.to_string());
-        self.start_plugin_loading_indication(&[plugin_id], &loading_indication);
-        self.loading_plugins.insert((plugin_id, run_plugin.clone()));
-
-        let plugin_executor = self.plugin_executor.clone();
-
         let Some(first_client_id) = self.get_first_client_id() else {
             log::error!("No connected clients, cannot reload plugin.");
             return Ok(());
@@ -2631,6 +2662,17 @@ impl WasmBridge {
             );
             return Ok(());
         };
+        self.cached_events_for_pending_plugins
+            .insert(plugin_id, vec![]);
+        self.cached_resizes_for_pending_plugins
+            .insert(plugin_id, size);
+
+        let mut loading_indication = LoadingIndication::new(run_plugin.location.to_string());
+        self.start_plugin_loading_indication(&[plugin_id], &loading_indication);
+        self.loading_plugins.insert((plugin_id, run_plugin));
+
+        let plugin_executor = self.plugin_executor.clone();
+
         let size = Size {
             rows: size.0,
             cols: size.1,
@@ -2648,9 +2690,11 @@ impl WasmBridge {
             size,
         );
 
-        plugin_executor.execute_for_plugin(
+        let (awaiting_publication_guard, disarmed) = self.begin_awaiting_publication(plugin_id);
+        let result = plugin_executor.try_execute_for_plugin_or_return(
             plugin_id,
             move |senders, plugin_map, connected_clients, plugin_cache, engine| {
+                let _awaiting_publication_guard = awaiting_publication_guard;
                 let skip_cache = true; // we want to explicitly reload the plugin
                 match load_and_publish_plugin(
                     PluginLoader::new(
@@ -2676,12 +2720,11 @@ impl WasmBridge {
                         Some(first_client_id),
                     ),
                 }
-                let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
-                    plugin_ids: vec![plugin_id],
-                    done_receiving_permissions: false,
-                });
             },
         );
+        if let Err(rejected) = result {
+            self.rollback_rejected_load(plugin_id, &disarmed, rejected);
+        }
         Ok(())
     }
     pub fn reload_plugin(&mut self, run_plugin: &RunPlugin) -> Result<()> {
@@ -2881,6 +2924,11 @@ impl WasmBridge {
                         || event_type == EventType::PermissionRequestResult)
                     && Self::message_is_directed_at_plugin(pid, cid, &plugin_id, &client_id)
                 {
+                    #[cfg(test)]
+                    if let Event::PermissionRequestResult(status) = event {
+                        self.permission_result_dispatches
+                            .push((plugin_id, client_id, *status));
+                    }
                     let event_id = atomic_kind.map(|kind| target.atomic_events.next_event_id(kind));
                     // Execute directly on pinned thread (no async I/O needed for event processing)
                     plugin_executor.execute_for_plugin(plugin_id, {
@@ -2960,6 +3008,11 @@ impl WasmBridge {
         // loop once more to update the cached events for the pending plugins (probably currently
         // being loaded, we'll send them these events when they load)
         for (pid, cid, event) in updates.drain(..) {
+            // Permission replies have their own targeted queue. The shared cache
+            // would replay a single client's reply to every instance.
+            if matches!(event, Event::PermissionRequestResult(_)) {
+                continue;
+            }
             if Self::is_refreshable_status_bar_state(pid, cid, &event) {
                 // These are current-state signals, not edge-triggered events.
                 // Deliver them directly to an already-ready exact target even
@@ -3325,12 +3378,83 @@ impl WasmBridge {
         }
         Ok(())
     }
+
+    fn mark_plugin_awaiting_publication(&mut self, plugin_id: PluginId) {
+        *self
+            .plugin_ids_awaiting_publication
+            .entry(plugin_id)
+            .or_default() += 1;
+    }
+
+    fn begin_awaiting_publication(
+        &mut self,
+        plugin_id: PluginId,
+    ) -> (AwaitingPublicationGuard, Arc<AtomicBool>) {
+        self.mark_plugin_awaiting_publication(plugin_id);
+        let disarmed = Arc::new(AtomicBool::new(false));
+        (
+            AwaitingPublicationGuard {
+                senders: self.senders.clone(),
+                plugin_id,
+                disarmed: Arc::clone(&disarmed),
+            },
+            disarmed,
+        )
+    }
+
+    fn rollback_rejected_awaiting_publication(
+        &mut self,
+        plugin_id: PluginId,
+        disarmed: &AtomicBool,
+        rejected: RejectedPluginJob,
+    ) {
+        log::error!("{}", rejected.error);
+        disarmed.store(true, Ordering::SeqCst);
+        drop(rejected);
+        self.clear_one_awaiting_publication(plugin_id);
+    }
+
+    fn rollback_rejected_load(
+        &mut self,
+        plugin_id: PluginId,
+        disarmed: &AtomicBool,
+        rejected: RejectedPluginJob,
+    ) {
+        self.rollback_rejected_awaiting_publication(plugin_id, disarmed, rejected);
+        if !self
+            .plugin_ids_awaiting_publication
+            .contains_key(&plugin_id)
+            && !self
+                .plugin_ids_waiting_for_permission_request
+                .contains(&plugin_id)
+        {
+            self.loading_plugins.retain(|(p_id, _)| p_id != &plugin_id);
+            self.cached_events_for_pending_plugins.remove(&plugin_id);
+            self.cached_resizes_for_pending_plugins.remove(&plugin_id);
+        }
+    }
+
+    fn clear_one_awaiting_publication(&mut self, plugin_id: PluginId) {
+        if let Some(count) = self.plugin_ids_awaiting_publication.get_mut(&plugin_id) {
+            *count -= 1;
+            if *count == 0 {
+                self.plugin_ids_awaiting_publication.remove(&plugin_id);
+            }
+        }
+    }
+
     pub fn apply_cached_events(
         &mut self,
         plugin_ids: Vec<PluginId>,
         done_receiving_permissions: bool,
         shutdown_sender: Sender<()>,
     ) -> Result<()> {
+        // A load completes even if its prompt keeps the event queue paused.
+        if !done_receiving_permissions {
+            for plugin_id in &plugin_ids {
+                self.clear_one_awaiting_publication(*plugin_id);
+            }
+        }
         // The canonical post-publication follow-up: effects of subscriptions
         // the plugin made while it was still loading are applied now, from the
         // published instance's own subscription set. Independent of the
@@ -3347,7 +3471,43 @@ impl WasmBridge {
             }
             self.plugin_ids_waiting_for_permission_request
                 .remove(&plugin_id);
+            let still_loading = self
+                .plugin_ids_awaiting_publication
+                .contains_key(&plugin_id);
+            let deferred = self
+                .deferred_permission_results
+                .remove(&plugin_id)
+                .unwrap_or_default();
+            for entry in deferred {
+                if self
+                    .plugin_map
+                    .lock()
+                    .unwrap()
+                    .get_running_plugin(plugin_id, entry.client_id)
+                    .is_none()
+                {
+                    if still_loading {
+                        self.deferred_permission_results
+                            .entry(plugin_id)
+                            .or_default()
+                            .push(entry);
+                    }
+                    continue;
+                }
+                if let Err(e) = self.apply_permission_request_result_now(
+                    plugin_id,
+                    entry,
+                    shutdown_sender.clone(),
+                ) {
+                    log::error!(
+                        "Failed to apply deferred permission request result for plugin {plugin_id}: {e}"
+                    );
+                }
+            }
             self.apply_cached_events_and_resizes_for_plugin(plugin_id, shutdown_sender.clone())?;
+            if still_loading {
+                continue;
+            }
             if let Some(run_plugin) = self.run_plugin_of_loading_plugin_id(plugin_id) {
                 applied_plugin_paths.insert(run_plugin.clone());
             }
@@ -3880,9 +4040,11 @@ impl WasmBridge {
             tab_index,
             size,
         );
-        plugin_executor.execute_for_plugin(
+        let (awaiting_publication_guard, disarmed) = self.begin_awaiting_publication(plugin_id);
+        let result = plugin_executor.try_execute_for_plugin_or_return(
             plugin_id,
             move |senders, plugin_map, connected_clients, plugin_cache, engine| {
+                let _awaiting_publication_guard = awaiting_publication_guard;
                 let skip_cache = false;
                 match load_and_publish_plugin(
                     PluginLoader::new(
@@ -3915,26 +4077,18 @@ impl WasmBridge {
                         let _ = senders.send_to_background_jobs(
                             BackgroundJob::StopPluginLoadingAnimation(plugin_id),
                         );
-                        let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
-                            plugin_ids: vec![plugin_id],
-                            done_receiving_permissions: false,
-                        });
                     },
                     Err(e) => {
                         log::error!(
                             "Failed to load plugin {plugin_id} for client {client_id}: {e}"
                         );
-                        // Same post-load follow-up as the other load paths, so
-                        // the pending-load state (including deferred
-                        // subscription effects) is always settled.
-                        let _ = senders.send_to_plugin(PluginInstruction::ApplyCachedEvents {
-                            plugin_ids: vec![plugin_id],
-                            done_receiving_permissions: false,
-                        });
                     },
                 }
             },
         );
+        if let Err(rejected) = result {
+            self.rollback_rejected_awaiting_publication(plugin_id, &disarmed, rejected);
+        }
     }
 
     pub fn reconfigure(
@@ -4498,6 +4652,80 @@ impl WasmBridge {
             };
         }
     }
+
+    fn plugin_location_for_permission_cache(
+        &self,
+        plugin_id: PluginId,
+        client_id: Option<ClientId>,
+    ) -> Option<String> {
+        let running_plugin = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin_id, client_id);
+        if let Some(plugin) = running_plugin {
+            let plugin = plugin.lock().unwrap();
+            return Some(plugin.store.data().plugin.location.to_string());
+        }
+        self.run_plugin_of_loading_plugin_id(plugin_id)
+            .map(|run| run.location.to_string())
+            .or_else(|| {
+                self.reserved_run_plugin(plugin_id)
+                    .map(|run| run.location.to_string())
+            })
+    }
+
+    fn persist_plugin_permission_cache(
+        &self,
+        plugin_id: PluginId,
+        client_id: Option<ClientId>,
+        permissions: &[PermissionType],
+        status: PermissionStatus,
+        cache_path: Option<PathBuf>,
+    ) -> Result<bool> {
+        let Some(location) = self.plugin_location_for_permission_cache(plugin_id, client_id) else {
+            return Ok(false);
+        };
+        let cached_permissions = if status == PermissionStatus::Granted {
+            permissions.to_vec()
+        } else {
+            vec![]
+        };
+        let mut cache = PermissionCache::from_path_or_default(cache_path);
+        cache.cache(location, cached_permissions);
+        cache
+            .write_to_file()
+            .with_context(|| format!("Failed to write plugin permission {plugin_id}"))?;
+        Ok(true)
+    }
+
+    fn set_running_plugin_permissions(
+        &self,
+        plugin_id: PluginId,
+        client_id: Option<ClientId>,
+        permissions: Vec<PermissionType>,
+        status: PermissionStatus,
+    ) -> Result<()> {
+        let running_plugin = self
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(plugin_id, client_id)
+            .ok_or_else(|| anyhow!("Failed to get running plugin"))?;
+        let permissions = if status == PermissionStatus::Granted {
+            HashSet::from_iter(permissions)
+        } else {
+            HashSet::new()
+        };
+        running_plugin
+            .lock()
+            .unwrap()
+            .store
+            .data_mut()
+            .set_permissions(permissions);
+        Ok(())
+    }
+
     /// Actor handler for `PermissionRequestResult`. Auto-grants (and cached
     /// grants) sent during `load()` can race ahead of publication into
     /// `plugin_map`; flushing cached events there would wipe deferred
@@ -4511,9 +4739,9 @@ impl WasmBridge {
         cache_path: Option<PathBuf>,
         shutdown_sender: Sender<()>,
     ) -> Result<()> {
-        let waiting_for_permission = self
-            .plugin_ids_waiting_for_permission_request
-            .contains(&plugin_id);
+        let awaiting_publication = self
+            .plugin_ids_awaiting_publication
+            .contains_key(&plugin_id);
         let pending_load = self.subscription_effects_must_wait_for_publication(plugin_id);
         let running_plugin_missing = self
             .plugin_map
@@ -4521,31 +4749,88 @@ impl WasmBridge {
             .unwrap()
             .get_running_plugin(plugin_id, client_id)
             .is_none();
-        if pending_load && (!waiting_for_permission || running_plugin_missing) {
-            self.plugin_ids_waiting_for_permission_request
-                .remove(&plugin_id);
-            let cached_events = self
-                .cached_events_for_pending_plugins
+        self.plugin_ids_waiting_for_permission_request
+            .remove(&plugin_id);
+        if awaiting_publication || (pending_load && running_plugin_missing) {
+            // The incoming generation can consult the cache before it publishes.
+            let persisted_to_cache = match self.persist_plugin_permission_cache(
+                plugin_id,
+                client_id,
+                &permissions,
+                status,
+                cache_path.clone(),
+            ) {
+                Ok(persisted) => persisted,
+                Err(e) => {
+                    log::error!("{e}");
+                    false
+                },
+            };
+            let deferred = self
+                .deferred_permission_results
                 .entry(plugin_id)
                 .or_default();
-            if cached_events.len() >= MAX_CACHED_EVENTS_PER_PENDING_PLUGIN {
-                cached_events.remove(0);
+            deferred.retain(|entry| client_id.is_some() && entry.client_id != client_id);
+            if deferred.len() >= MAX_CACHED_EVENTS_PER_PENDING_PLUGIN {
+                deferred.remove(0);
             }
-            cached_events.push(EventOrPipeMessage::Event(Box::new(
-                Event::PermissionRequestResult(status),
-            )));
+            deferred.push(DeferredPermissionRequestResult {
+                client_id,
+                permissions,
+                status,
+                cache_path,
+                persisted_to_cache,
+            });
             return Ok(());
-        } else if running_plugin_missing {
-            // Neither published nor loading (already unloaded/cancelled): clear
-            // waiting state without leaving a zombie key in the pending cache.
-            self.plugin_ids_waiting_for_permission_request
-                .remove(&plugin_id);
+        }
+        if running_plugin_missing {
+            self.deferred_permission_results.remove(&plugin_id);
             return Ok(());
         }
 
-        if let Err(e) =
+        // A live post-publication answer supersedes any older deferred entry
+        // for the same target so the trailing apply_cached_events(true) cannot
+        // replay a stale pre-publication decision over this fresher result.
+        if let Some(entries) = self.deferred_permission_results.get_mut(&plugin_id) {
+            entries.retain(|entry| client_id.is_some() && entry.client_id != client_id);
+            if entries.is_empty() {
+                self.deferred_permission_results.remove(&plugin_id);
+            }
+        }
+
+        self.apply_permission_request_result_now(
+            plugin_id,
+            DeferredPermissionRequestResult {
+                client_id,
+                permissions,
+                status,
+                cache_path,
+                persisted_to_cache: false,
+            },
+            shutdown_sender.clone(),
+        )?;
+        self.apply_cached_events(vec![plugin_id], true, shutdown_sender)
+    }
+
+    fn apply_permission_request_result_now(
+        &mut self,
+        plugin_id: PluginId,
+        entry: DeferredPermissionRequestResult,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        let DeferredPermissionRequestResult {
+            client_id,
+            permissions,
+            status,
+            cache_path,
+            persisted_to_cache,
+        } = entry;
+        let result = if persisted_to_cache {
+            self.set_running_plugin_permissions(plugin_id, client_id, permissions, status)
+        } else {
             self.cache_plugin_permissions(plugin_id, client_id, permissions, status, cache_path)
-        {
+        };
+        if let Err(e) = result {
             log::error!("{}", e);
         }
 
@@ -4554,10 +4839,9 @@ impl WasmBridge {
             client_id,
             Event::PermissionRequestResult(status),
         )];
-        self.update_plugins(updates, shutdown_sender.clone())?;
-        let done_receiving_permissions = true;
-        self.apply_cached_events(vec![plugin_id], done_receiving_permissions, shutdown_sender)
+        self.update_plugins(updates, shutdown_sender)
     }
+
     pub fn cache_plugin_permissions(
         &mut self,
         plugin_id: PluginId,
@@ -8786,7 +9070,7 @@ mod layout_plugin_transaction_tests {
                 Some(7),
                 vec![PermissionType::RunCommands],
                 PermissionStatus::Granted,
-                None,
+                Some(dirs.path().join("auto-grant-permissions.kdl")),
                 shutdown_tx.clone(),
             )
             .unwrap();
@@ -8819,16 +9103,11 @@ mod layout_plugin_transaction_tests {
         );
         assert!(
             bridge
-                .cached_events_for_pending_plugins
+                .deferred_permission_results
                 .get(&authority)
-                .is_some_and(|events| events.iter().any(|entry| matches!(
-                    entry,
-                    EventOrPipeMessage::Event(event)
-                        if matches!(
-                            event.as_ref(),
-                            Event::PermissionRequestResult(PermissionStatus::Granted)
-                        )
-                ))),
+                .is_some_and(|results| results
+                    .iter()
+                    .any(|entry| entry.status == PermissionStatus::Granted)),
             "early PermissionRequestResult must stay buffered for post-publication replay"
         );
         assert!(
@@ -8881,6 +9160,7 @@ mod layout_plugin_transaction_tests {
                 .deferred_subscription_effects
                 .contains(&(authority, 7))
         );
+        assert!(!bridge.deferred_permission_results.contains_key(&authority));
         assert!(
             !bridge
                 .cached_events_for_pending_plugins
@@ -8913,6 +9193,692 @@ mod layout_plugin_transaction_tests {
         assert!(
             rendered_permission_result,
             "the plugin never received/rendered its buffered PermissionRequestResult"
+        );
+    }
+
+    /// Follow-up contract #1 (Centrala 6482244c): when a user answers an
+    /// external plugin's permission prompt BEFORE the instance is published
+    /// into `plugin_map`, the full result (`permissions`, `client_id`,
+    /// `cache_path`) must be preserved and replayed after publication — setting
+    /// `env.permissions` on the target client, persisting `cache_path`, and
+    /// delivering `Event::PermissionRequestResult` only to the addressed client.
+    #[test]
+    fn pre_publication_permission_request_result_preserves_permissions_cache_and_client_target() {
+        let dirs = tempfile::tempdir().unwrap();
+        let cache_path = dirs.path().join("external-permissions.kdl");
+        let (senders, plugin_rx, screen_rx) = capturing_senders();
+        let (mut bridge, transaction_id, ids, authority) =
+            real_activation_bridge_with(&dirs, senders, &[7, 8]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let gate = Arc::new(LayoutPluginLoadTestGate::new());
+        bridge.layout_plugin_test_hooks.before_publish_gate = Some(gate.clone());
+        let tracker = bridge.layout_plugin_reservations[&transaction_id]
+            .tracker
+            .clone();
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Activate,
+                ids.clone(),
+            )
+            .unwrap();
+        gate.entered.wait(); // load finished; not yet published into plugin_map
+
+        // Simulate an external plugin requesting permissions during load():
+        // CachePluginEvents marks it waiting, then the user answers for client 7
+        // before publication into plugin_map completes.
+        bridge.cache_plugin_events(authority);
+        let requested_permissions = vec![
+            PermissionType::ReadApplicationState,
+            PermissionType::RunCommands,
+        ];
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                requested_permissions.clone(),
+                PermissionStatus::Granted,
+                Some(cache_path.clone()),
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+        for (plugin_id, client_id, events) in drain_subscription_messages(&plugin_rx) {
+            actor_handles_subscription(&mut bridge, plugin_id, client_id, events);
+        }
+
+        assert!(
+            bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority),
+            "pre-publication PermissionRequestResult must not clear loading_plugins"
+        );
+        let pre_publish_location = bridge
+            .run_plugin_of_loading_plugin_id(authority)
+            .expect("loading plugin metadata must exist before publication")
+            .location
+            .to_string();
+        let pre_publish_cached = PermissionCache::from_path_or_default(Some(cache_path.clone()))
+            .get_permissions(pre_publish_location)
+            .map(|perms| perms.iter().copied().collect::<HashSet<_>>());
+        let expected_pre_publish: HashSet<PermissionType> =
+            requested_permissions.iter().copied().collect();
+        assert_eq!(
+            pre_publish_cached,
+            Some(expected_pre_publish),
+            "permission decision must persist to PermissionCache immediately so an in-flight generation reads it"
+        );
+
+        gate.release.wait();
+        assert!(tracker.wait_for_idle(Duration::from_secs(60)));
+
+        // Reset env.permissions on both published client instances to empty so
+        // this test isolates the post-publication PermissionRequestResult replay
+        // (external plugins start without built-in auto-granted permissions).
+        let plugin_location = {
+            let map = bridge.plugin_map.lock().unwrap();
+            let client7 = map.get_running_plugin(authority, Some(7)).unwrap();
+            let client8 = map.get_running_plugin(authority, Some(8)).unwrap();
+            let loc = {
+                let mut guard = client7.lock().unwrap();
+                guard.store.data_mut().set_permissions(HashSet::new());
+                guard.store.data().plugin.location.to_string()
+            };
+            client8
+                .lock()
+                .unwrap()
+                .store
+                .data_mut()
+                .set_permissions(HashSet::new());
+            loc
+        };
+
+        // Drain pre-replay Screen messages so PluginBytes reflects only replay.
+        let _ = screen_rx.try_iter().count();
+
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx)
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        bridge
+            .plugin_executor
+            .execute_for_plugin(authority, move |_, _, _, _, _| {
+                done_tx.send(()).unwrap();
+            });
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (client7_perms, client8_perms) = {
+            let map = bridge.plugin_map.lock().unwrap();
+            let c7 = map
+                .get_running_plugin(authority, Some(7))
+                .unwrap()
+                .lock()
+                .unwrap()
+                .store
+                .data()
+                .permissions
+                .lock()
+                .unwrap()
+                .clone();
+            let c8 = map
+                .get_running_plugin(authority, Some(8))
+                .unwrap()
+                .lock()
+                .unwrap()
+                .store
+                .data()
+                .permissions
+                .lock()
+                .unwrap()
+                .clone();
+            (c7, c8)
+        };
+        let expected_set: HashSet<PermissionType> = requested_permissions.iter().copied().collect();
+        let dispatches = bridge.permission_result_dispatches.clone();
+        let cached_permissions = PermissionCache::from_path_or_default(Some(cache_path.clone()))
+            .get_permissions(plugin_location)
+            .map(|perms| perms.iter().copied().collect::<HashSet<_>>());
+
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Compensate {
+                    reason: "test cleanup".to_owned(),
+                },
+                ids,
+            )
+            .unwrap();
+
+        assert_eq!(
+            client7_perms,
+            Some(expected_set.clone()),
+            "client 7 env.permissions must be populated after publication"
+        );
+        assert_eq!(
+            client8_perms,
+            Some(HashSet::new()),
+            "unrelated client 8 must not receive client 7's permission grant"
+        );
+        assert_eq!(
+            cached_permissions,
+            Some(expected_set),
+            "cache_plugin_permissions must persist the granted permissions to cache_path"
+        );
+        assert_eq!(
+            dispatches,
+            vec![(authority, 7, PermissionStatus::Granted)],
+            "Event::PermissionRequestResult must target client 7 exactly once, never client 8"
+        );
+    }
+
+    /// Follow-up contract #2 (Centrala 6482244c): during a reload of a plugin
+    /// with an open permission prompt, the OLD generation is still published in
+    /// `plugin_map` while the NEW generation is loading. A PermissionRequestResult
+    /// arriving in that window must NOT take the live path or call
+    /// `apply_cached_events(true)` prematurely against the old generation; it
+    /// must wait for the new generation to publish and then apply cleanly.
+    #[test]
+    fn reload_with_open_permission_prompt_defers_result_until_new_generation_publishes() {
+        let dirs = tempfile::tempdir().unwrap();
+        let cache_path = dirs.path().join("reload-permissions.kdl");
+        let (mut bridge, _transaction_id, plugin_rx, _screen_rx, authority) =
+            published_plugin_without_initial_keybinds(&dirs, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+
+        // Generation 1 has an open permission prompt when reload starts.
+        bridge.cache_plugin_events(authority);
+
+        let gate = Arc::new(LayoutPluginLoadTestGate::new());
+        bridge.layout_plugin_test_hooks.before_publish_gate = Some(gate.clone());
+        bridge.reload_plugin_with_id(authority).unwrap();
+        gate.entered.wait(); // generation 2 loaded; generation 1 still published in plugin_map
+
+        for (plugin_id, client_id, events) in drain_subscription_messages(&plugin_rx) {
+            bridge.handle_plugin_subscribed_to_events(plugin_id, client_id, events);
+        }
+
+        let granted = vec![
+            PermissionType::ReadApplicationState,
+            PermissionType::ChangeApplicationState,
+        ];
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                granted.clone(),
+                PermissionStatus::Granted,
+                Some(cache_path.clone()),
+                shutdown_tx,
+            )
+            .unwrap();
+
+        // While generation 2 is still unpublished, its loading state and
+        // deferred subscription effects must remain intact and generation 1
+        // must not receive the new permissions or InitialKeybinds.
+        assert!(
+            bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority),
+            "reload PermissionRequestResult prematurely cleared loading_plugins before generation 2 published"
+        );
+        assert!(
+            bridge
+                .deferred_subscription_effects
+                .contains(&(authority, 7)),
+            "reload PermissionRequestResult prematurely wiped generation 2 deferred_subscription_effects"
+        );
+        assert!(
+            initial_keybind_updates(&plugin_rx).is_empty(),
+            "generation 1 stole generation 2's InitialKeybinds before swap"
+        );
+        let gen1_location = bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(authority, Some(7))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .store
+            .data()
+            .plugin
+            .location
+            .to_string();
+        assert!(
+            PermissionCache::from_path_or_default(Some(cache_path.clone()))
+                .check_permissions(gen1_location, &granted),
+            "permission cache must persist immediately during reload so generation 2 does not prompt twice"
+        );
+        assert!(
+            bridge.permission_result_dispatches.is_empty(),
+            "PermissionRequestResult event must remain deferred until generation 2 swaps in"
+        );
+
+        gate.release.wait();
+        let keybinds = drive_actor_until_apply_cached(&mut bridge, &plugin_rx, authority);
+
+        let (gen2_perms, plugin_location) = {
+            let map = bridge.plugin_map.lock().unwrap();
+            let running = map.get_running_plugin(authority, Some(7)).unwrap();
+            let guard = running.lock().unwrap();
+            (
+                guard.store.data().permissions.lock().unwrap().clone(),
+                guard.store.data().plugin.location.to_string(),
+            )
+        };
+        let expected_set: HashSet<PermissionType> = granted.into_iter().collect();
+        let cached_permissions = PermissionCache::from_path_or_default(Some(cache_path))
+            .get_permissions(plugin_location)
+            .map(|perms| perms.iter().copied().collect::<HashSet<_>>());
+
+        assert!(
+            keybinds.contains(&(Some(authority), Some(7))),
+            "generation 2 never received InitialKeybinds after swap: {keybinds:?}"
+        );
+        assert_eq!(
+            gen2_perms,
+            Some(expected_set.clone()),
+            "generation 2 must receive the deferred permission grant after swap"
+        );
+        assert_eq!(
+            cached_permissions,
+            Some(expected_set),
+            "deferred permission grant must be persisted to cache_path after reload swap"
+        );
+        assert!(
+            !bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority)
+        );
+        assert!(bridge.deferred_subscription_effects.is_empty());
+    }
+
+    /// Anti-deadlock contract: when an external plugin publishes first and
+    /// `ApplyCachedEvents { done_receiving_permissions: false }` pauses on an
+    /// unanswered permission prompt, a subsequent `PermissionRequestResult`
+    /// after publication must still apply immediately and clear loading state.
+    #[test]
+    fn post_publication_permission_prompt_flushes_when_answered_after_apply_cached() {
+        let dirs = tempfile::tempdir().unwrap();
+        let cache_path = dirs.path().join("post-pub-permissions.kdl");
+        let (senders, _plugin_rx, _screen_rx) = capturing_senders();
+        let (mut bridge, transaction_id, ids, authority) =
+            real_activation_bridge_with(&dirs, senders, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let gate = Arc::new(LayoutPluginLoadTestGate::new());
+        bridge.layout_plugin_test_hooks.before_publish_gate = Some(gate.clone());
+        let tracker = bridge.layout_plugin_reservations[&transaction_id]
+            .tracker
+            .clone();
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Activate,
+                ids.clone(),
+            )
+            .unwrap();
+        gate.entered.wait();
+
+        bridge.cache_plugin_events(authority);
+        gate.release.wait();
+        assert!(tracker.wait_for_idle(Duration::from_secs(60)));
+
+        // Post-publication ApplyCachedEvents arrives while user has NOT answered yet.
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx.clone())
+            .unwrap();
+        assert!(
+            bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority),
+            "loading_plugins stays paused until user answers permission prompt"
+        );
+
+        // Now user answers AFTER publication.
+        let granted = vec![PermissionType::ReadApplicationState];
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                granted.clone(),
+                PermissionStatus::Granted,
+                Some(cache_path.clone()),
+                shutdown_tx,
+            )
+            .unwrap();
+
+        let (perms, plugin_location) = {
+            let map = bridge.plugin_map.lock().unwrap();
+            let running = map.get_running_plugin(authority, Some(7)).unwrap();
+            let guard = running.lock().unwrap();
+            (
+                guard.store.data().permissions.lock().unwrap().clone(),
+                guard.store.data().plugin.location.to_string(),
+            )
+        };
+        let expected_set: HashSet<PermissionType> = granted.into_iter().collect();
+        let cached_permissions = PermissionCache::from_path_or_default(Some(cache_path))
+            .get_permissions(plugin_location)
+            .map(|p| p.iter().copied().collect::<HashSet<_>>());
+
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Compensate {
+                    reason: "test cleanup".to_owned(),
+                },
+                ids,
+            )
+            .unwrap();
+
+        assert_eq!(perms, Some(expected_set.clone()));
+        assert_eq!(cached_permissions, Some(expected_set));
+        assert!(
+            !bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority),
+            "post-publication PermissionRequestResult must flush and clear loading_plugins"
+        );
+    }
+
+    /// Adrian + Karol PR #46 review contract:
+    /// 1) Synchronous enqueue rejection in `reload_plugin_with_id` and
+    ///    `start_plugin_instance_for_client` rolls back `plugin_ids_awaiting_publication`
+    ///    immediately without emitting a spurious `ApplyCachedEvents`.
+    /// 2) A panic unwind inside an accepted executor task holding
+    ///    `AwaitingPublicationGuard` still emits `ApplyCachedEvents { false }` via
+    ///    `Drop` so subsequent `PermissionRequestResult`s are never wedged.
+    #[test]
+    fn rejected_reload_and_client_load_release_awaiting_publication_without_wedging_permissions() {
+        let dirs = tempfile::tempdir().unwrap();
+        let cache_path = dirs.path().join("rejected-load-permissions.kdl");
+        let (mut bridge, _transaction_id, plugin_rx, _screen_rx, authority) =
+            published_plugin_without_initial_keybinds(&dirs, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+
+        // Drain any setup messages on plugin_rx.
+        while plugin_rx.try_recv().is_ok() {}
+
+        // 1. Rejected enqueue on reload_plugin_with_id rolls back synchronously.
+        bridge
+            .plugin_executor
+            .reject_next_enqueue_for_plugin(authority);
+        bridge.reload_plugin_with_id(authority).unwrap();
+        assert!(
+            !bridge
+                .plugin_ids_awaiting_publication
+                .contains_key(&authority),
+            "awaiting publication refcount must roll back synchronously after rejected reload"
+        );
+        assert!(
+            !bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == authority),
+            "rejected reload must not leave stale loading_plugins state"
+        );
+
+        // 2. Rejected enqueue on second-client start_plugin_instance_for_client rolls back synchronously.
+        bridge
+            .plugin_executor
+            .reject_next_enqueue_for_plugin(authority);
+        bridge.add_client(8).unwrap();
+        assert!(
+            !bridge
+                .plugin_ids_awaiting_publication
+                .contains_key(&authority),
+            "awaiting publication refcount must roll back synchronously after rejected second-client load"
+        );
+
+        // 3. Accepted executor task that panics still emits ApplyCachedEvents(false) via Drop.
+        let (panic_guard, _disarmed) = bridge.begin_awaiting_publication(authority);
+        bridge
+            .plugin_executor
+            .execute_for_plugin(authority, move |_, _, _, _, _| {
+                let _guard = panic_guard;
+                panic!("simulated plugin load panic");
+            });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        bridge
+            .plugin_executor
+            .execute_for_plugin(authority, move |_, _, _, _, _| {
+                done_tx.send(()).unwrap();
+            });
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let mut saw_panic_followup = false;
+        while let Ok((instruction, _)) = plugin_rx.try_recv() {
+            if let PluginInstruction::ApplyCachedEvents {
+                plugin_ids,
+                done_receiving_permissions,
+            } = instruction
+            {
+                if plugin_ids.contains(&authority) && !done_receiving_permissions {
+                    saw_panic_followup = true;
+                }
+                bridge
+                    .apply_cached_events(
+                        plugin_ids,
+                        done_receiving_permissions,
+                        shutdown_tx.clone(),
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(
+            saw_panic_followup,
+            "panicking executor task must emit ApplyCachedEvents(false) via AwaitingPublicationGuard Drop"
+        );
+        assert!(
+            !bridge
+                .plugin_ids_awaiting_publication
+                .contains_key(&authority),
+            "awaiting publication refcount must return to 0 after panic unwind followup"
+        );
+
+        // 4. Subsequent PermissionRequestResult for live client 7 executes immediately (never wedged).
+        {
+            let map = bridge.plugin_map.lock().unwrap();
+            map.get_running_plugin(authority, Some(7))
+                .unwrap()
+                .lock()
+                .unwrap()
+                .store
+                .data_mut()
+                .set_permissions(HashSet::new());
+        }
+        bridge.permission_result_dispatches.clear();
+        let granted = vec![PermissionType::RunCommands];
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                granted.clone(),
+                PermissionStatus::Granted,
+                Some(cache_path),
+                shutdown_tx,
+            )
+            .unwrap();
+
+        let client7_perms = bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(authority, Some(7))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .store
+            .data()
+            .permissions
+            .lock()
+            .unwrap()
+            .clone();
+        let expected: HashSet<PermissionType> = granted.into_iter().collect();
+        assert_eq!(client7_perms, Some(expected));
+        assert!(
+            !bridge.deferred_permission_results.contains_key(&authority),
+            "live PermissionRequestResult must apply immediately, not stay wedged in deferred queue"
+        );
+        assert_eq!(
+            bridge.permission_result_dispatches,
+            vec![(authority, 7, PermissionStatus::Granted)]
+        );
+    }
+
+    /// A client that attaches after the layout is reserved but before it is
+    /// activated has its own load dropped by the executor: no thread is assigned
+    /// yet. That must not leave the owner loading after activation completes.
+    #[test]
+    fn attach_before_activation_does_not_leave_the_owner_loading_forever() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (senders, _plugin_rx, _screen_rx) = capturing_senders();
+        let (mut bridge, transaction_id, ids, authority) =
+            real_activation_bridge_with(&dirs, senders, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        let tracker = bridge.layout_plugin_reservations[&transaction_id]
+            .tracker
+            .clone();
+
+        // The call add_client makes for a reserved owner.
+        bridge.ensure_plugin_instance_for_client(authority, 8);
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Activate,
+                ids.clone(),
+            )
+            .unwrap();
+        assert!(tracker.wait_for_idle(Duration::from_secs(60)));
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx)
+            .unwrap();
+
+        let awaiting = bridge
+            .plugin_ids_awaiting_publication
+            .get(&authority)
+            .copied();
+        let still_loading = bridge
+            .loading_plugins
+            .iter()
+            .any(|(loading_id, _)| *loading_id == authority);
+        bridge
+            .resolve_layout_plugins(
+                transaction_id,
+                LayoutPluginResolution::Compensate {
+                    reason: "test cleanup".to_owned(),
+                },
+                ids,
+            )
+            .unwrap();
+
+        assert_eq!(awaiting, None, "a dropped job must release its count");
+        assert!(
+            !still_loading,
+            "activation finished, the owner is not loading"
+        );
+    }
+
+    /// Karol PR #46 review #2: a Grant or Deny answered during reload must
+    /// update `PermissionCache` immediately (before publication finishes) so the
+    /// incoming generation neither prompts twice after a Grant nor auto-grants
+    /// stale cached permissions after a Deny.
+    #[test]
+    fn reload_permission_denial_clears_permission_cache_immediately_before_new_generation() {
+        let dirs = tempfile::tempdir().unwrap();
+        let cache_path = dirs.path().join("reload-denial-permissions.kdl");
+        let (mut bridge, _transaction_id, plugin_rx, _screen_rx, authority) =
+            published_plugin_without_initial_keybinds(&dirs, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+
+        let plugin_location = bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(authority, Some(7))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .store
+            .data()
+            .plugin
+            .location
+            .to_string();
+
+        let required_perms = vec![PermissionType::RunCommands];
+        // Seed PermissionCache with an older Grant from generation 1.
+        let mut initial_cache = PermissionCache::from_path_or_default(Some(cache_path.clone()));
+        initial_cache.cache(plugin_location.clone(), required_perms.clone());
+        initial_cache.write_to_file().unwrap();
+        assert!(
+            PermissionCache::from_path_or_default(Some(cache_path.clone()))
+                .check_permissions(plugin_location.clone(), &required_perms)
+        );
+
+        // Start a reload (parked in-flight via awaiting_publication + loading_plugins).
+        bridge.cache_plugin_events(authority);
+        bridge.mark_plugin_awaiting_publication(authority);
+        let run_plugin = bridge.run_plugin_of_plugin_id(authority).unwrap();
+        bridge.loading_plugins.insert((authority, run_plugin));
+
+        // User denies while reload is still in flight.
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                vec![PermissionType::RunCommands],
+                PermissionStatus::Denied,
+                Some(cache_path.clone()),
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+
+        // BEFORE reload finishes, PermissionCache must ALREADY reflect the denial
+        // so the incoming generation cannot auto-grant stale RunCommands.
+        assert!(
+            !PermissionCache::from_path_or_default(Some(cache_path.clone()))
+                .check_permissions(plugin_location.clone(), &required_perms),
+            "PermissionCache must clear revoked permissions immediately during reload"
+        );
+        // Instance & event remain deferred until reload publication completes.
+        assert!(
+            bridge.deferred_permission_results.contains_key(&authority),
+            "instance update and PermissionRequestResult event stay deferred until publication"
+        );
+
+        // Complete reload publication and verify the new instance receives Denied.
+        bridge.permission_result_dispatches.clear();
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx)
+            .unwrap();
+        let _ = plugin_rx.try_iter().count();
+
+        let client7_perms = bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(authority, Some(7))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .store
+            .data()
+            .permissions
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(client7_perms, Some(HashSet::new()));
+        assert_eq!(
+            bridge.permission_result_dispatches,
+            vec![(authority, 7, PermissionStatus::Denied)]
+        );
+        assert!(
+            !PermissionCache::from_path_or_default(Some(cache_path))
+                .check_permissions(plugin_location, &required_perms)
         );
     }
 
