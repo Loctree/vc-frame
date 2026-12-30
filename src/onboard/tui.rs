@@ -92,24 +92,37 @@ fn configure_prefs(theme: &SimpleTheme, mut prefs: UserPrefs) -> Option<UserPref
         choices[selected].clone()
     });
 
-    prefs.mouse_mode = Some(confirm_flag(
+    let mut mouse_mode = confirm_flag(
         theme,
-        "Mouse mode (Shift bypasses capture)",
+        "Mouse mode — clickable Sessions rail, tabs, buttons, and wheel scroll (hold Shift to bypass)",
         prefs.display_mouse_mode(),
-    )?);
+    )?;
+    if !mouse_mode {
+        println!(
+            "\nWarning: disabling mouse mode turns off clickable Sessions rail, tabs, and buttons,\n\
+             and causes wheel scroll to send Up/Down arrow keys in alt-screen terminals\n\
+             (such as vc-terminal / Alacritty)."
+        );
+        let _ = io::stdout().flush();
+        let keep_enabled = confirm_flag(theme, "Keep mouse mode enabled? (recommended)", true)?;
+        if keep_enabled {
+            mouse_mode = true;
+        }
+    }
+    prefs.mouse_mode = Some(mouse_mode);
     prefs.pane_frames = Some(confirm_flag(
         theme,
-        "Draw pane frames",
+        "Pane frames — draw borders and titles around panes",
         prefs.display_pane_frames(),
     )?);
     prefs.copy_on_select = Some(confirm_flag(
         theme,
-        "Copy to the clipboard when selecting text",
+        "Copy on select — copy mouse selections to the clipboard",
         prefs.display_copy_on_select(),
     )?);
     prefs.simplified_ui = Some(confirm_flag(
         theme,
-        "Simplified UI (plugin layout compatible with more fonts)",
+        "Simplified UI — flat chrome tiles compatible with all monospace fonts",
         prefs.display_simplified_ui(),
     )?);
     Some(prefs)

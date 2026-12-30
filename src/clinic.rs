@@ -38,6 +38,7 @@ use zellij_utils::input::config::{Config, ConfigError, DEFAULT_CONFIG_FILE_NAME}
 use zellij_utils::input::keybinds::Keybinds;
 use zellij_utils::input::layout::Layout;
 use zellij_utils::input::options::Options;
+use zellij_utils::input::user_prefs;
 
 // ---------------------------------------------------------------- findings ---
 
@@ -639,6 +640,7 @@ fn diagnose_full(
                 .ok_notes
                 .push((Section::ConfigParse, "nothing to parse".to_owned()));
             diagnose_lock(&mut diagnosis, &contract.options, &contract.keybinds);
+            diagnose_mouse_mode(&mut diagnosis, Some(path), &contract.options);
         },
         _ => {
             diagnosis.ok_notes.push((
@@ -649,6 +651,7 @@ fn diagnose_full(
                 .ok_notes
                 .push((Section::ConfigParse, "nothing to parse".to_owned()));
             diagnose_lock(&mut diagnosis, &contract.options, &contract.keybinds);
+            diagnose_mouse_mode(&mut diagnosis, None, &contract.options);
         },
     }
 
@@ -936,6 +939,7 @@ fn diagnose_config(diagnosis: &mut Diagnosis, path: &Path, raw: &str, contract: 
     }
 
     diagnose_lock(diagnosis, &effective.options, &effective.keybinds);
+    diagnose_mouse_mode(diagnosis, Some(path), &effective.options);
 }
 
 /// Apply the same layout overlay startup uses: `default_layout` (or the
@@ -1154,6 +1158,75 @@ fn diagnose_lock(diagnosis: &mut Diagnosis, options: &Options, keybinds: &Keybin
                 "LOCK keeps its navigation".to_owned()
             },
         )),
+    }
+}
+
+/// Audit effective `mouse_mode` across both `config.kdl` and sibling
+/// `config.toml` (written by `vc-frame onboard`). Disabling mouse reporting
+/// breaks clickable Sessions rail, tabs, buttons, and turns wheel scrolling
+/// into Up/Down arrow keys in alt-screen host terminals.
+fn diagnose_mouse_mode(diagnosis: &mut Diagnosis, config_path: Option<&Path>, options: &Options) {
+    let prefs_path = config_path
+        .and_then(Path::parent)
+        .map(|dir| dir.join(user_prefs::USER_PREFS_FILE_NAME));
+    let mut effective_options = options.clone();
+    let mut disabled_by_toml: Option<PathBuf> = None;
+
+    if let Some(ref path) = prefs_path
+        && path.exists()
+    {
+        match user_prefs::load(path) {
+            Ok(prefs) => {
+                if prefs.mouse_mode == Some(false) {
+                    disabled_by_toml = Some(path.clone());
+                }
+                effective_options = prefs.apply_to_options(effective_options);
+            },
+            Err(error) => {
+                diagnosis.findings.push(Finding::new(
+                    Section::ConfigParse,
+                    Severity::Error,
+                    format!(
+                        "operator preferences at {} cannot be loaded: {error}",
+                        path.display()
+                    ),
+                    "fix or remove the broken config.toml so vc-frame preferences load cleanly",
+                ));
+            },
+        }
+    }
+
+    if effective_options.mouse_mode == Some(false) {
+        let (source, remediation) = match disabled_by_toml {
+            Some(path) => (
+                format!("{} (overrides config.kdl)", path.display()),
+                format!(
+                    "set `mouse_mode = true` in {}, or re-run `vc-frame onboard`",
+                    path.display()
+                ),
+            ),
+            None => {
+                let target = config_path
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "config.kdl".to_owned());
+                (
+                    target.clone(),
+                    format!("set `mouse_mode true` (or remove `mouse_mode false`) in {target}"),
+                )
+            },
+        };
+        diagnosis.findings.push(
+            Finding::new(
+                Section::ConfigShadowing,
+                Severity::Critical,
+                format!("mouse_mode is disabled in {source} — clickable chrome and wheel scroll are off"),
+                remediation,
+            )
+            .with_detail(vec![
+                "with mouse_mode disabled, vc-frame never enables terminal mouse reporting: clicking the Sessions rail, tabs, Quick cmd, Voc, or status bar stops working".to_owned(),
+                "alt-screen host terminals (such as vc-terminal / Alacritty) also translate scroll wheel events into Up/Down arrow keys instead of scrolling panes".to_owned(),
+            ]),
+        );
     }
 }
 
@@ -3179,5 +3252,66 @@ mod server_drift_tests {
         assert_eq!(format_age(600), "10m");
         assert_eq!(format_age(7_200), "2h");
         assert_eq!(format_age(200_000), "2d");
+    }
+
+    #[test]
+    fn doctor_flags_mouse_mode_disabled_in_config_toml_overriding_kdl() {
+        let dir = tempfile::tempdir().unwrap();
+        let kdl = dir.path().join("config.kdl");
+        std::fs::write(&kdl, "mouse_mode true\n").unwrap();
+        std::fs::write(
+            dir.path().join(user_prefs::USER_PREFS_FILE_NAME),
+            "[onboarding]\ncompleted = true\n\n[preferences]\nmouse_mode = false\n",
+        )
+        .unwrap();
+
+        let diagnosis = diagnose_full(Some(&kdl), Some("mouse_mode true\n"), None);
+        assert_eq!(diagnosis.exit_code(), 2);
+        let finding = diagnosis
+            .findings
+            .iter()
+            .find(|f| f.title.contains("mouse_mode is disabled"))
+            .expect("expected Critical mouse_mode finding");
+        assert_eq!(finding.severity, Severity::Critical);
+        assert!(finding.title.contains("config.toml"));
+    }
+
+    #[test]
+    fn doctor_flags_mouse_mode_disabled_in_config_kdl() {
+        let dir = tempfile::tempdir().unwrap();
+        let kdl = dir.path().join("config.kdl");
+        let raw = "mouse_mode false\n";
+        std::fs::write(&kdl, raw).unwrap();
+
+        let diagnosis = diagnose_full(Some(&kdl), Some(raw), None);
+        assert_eq!(diagnosis.exit_code(), 2);
+        let finding = diagnosis
+            .findings
+            .iter()
+            .find(|f| f.title.contains("mouse_mode is disabled"))
+            .expect("expected Critical mouse_mode finding");
+        assert_eq!(finding.severity, Severity::Critical);
+        assert!(finding.title.contains("config.kdl"));
+    }
+
+    #[test]
+    fn doctor_accepts_mouse_mode_enabled_in_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let kdl = dir.path().join("config.kdl");
+        let raw = "mouse_mode true\n";
+        std::fs::write(&kdl, raw).unwrap();
+        std::fs::write(
+            dir.path().join(user_prefs::USER_PREFS_FILE_NAME),
+            "[onboarding]\ncompleted = true\n\n[preferences]\nmouse_mode = true\n",
+        )
+        .unwrap();
+
+        let diagnosis = diagnose_full(Some(&kdl), Some(raw), None);
+        assert!(
+            !diagnosis
+                .findings
+                .iter()
+                .any(|f| f.title.contains("mouse_mode is disabled"))
+        );
     }
 }

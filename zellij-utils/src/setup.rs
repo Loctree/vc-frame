@@ -630,8 +630,12 @@ impl Setup {
         )
         .unwrap();
         message.push_str("[MOUSE INTERACTION]: \n");
-        message.push_str(" Can be temporarily disabled through pressing the [SHIFT] key.\n");
-        message.push_str(" If that doesn't fix any issues consider disabling mouse handling in vc-frame: 'vc-frame options --disable-mouse-mode'\n");
+        message.push_str(
+            " Enabled by default (clickable Sessions rail, tabs, buttons, and pane wheel scrolling).\n",
+        );
+        message.push_str(
+            " Hold [SHIFT] to temporarily bypass mouse capture for raw terminal selection.\n",
+        );
 
         let default_editor = std::env::var("EDITOR")
             .or_else(|_| std::env::var("VISUAL"))

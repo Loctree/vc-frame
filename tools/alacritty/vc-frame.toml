@@ -204,7 +204,9 @@ mods = "Command"
 chars = "\u001B[1;9B"
 
 [[keyboard.bindings]]
-key = "Period"
+# macOS winit matches the shifted logical key for Command+Shift+Period (`>`),
+# rather than the unshifted key (`Period`).
+key = ">"
 mods = "Command|Shift"
 chars = "\u001B[46;10u"
 
@@ -212,6 +214,11 @@ chars = "\u001B[46;10u"
 key = "E"
 mods = "Command"
 chars = "\u001B[101;9u"
+
+[[keyboard.bindings]]
+key = "N"
+mods = "Command"
+chars = "\u001B[110;9u"
 
 # Word-jump for the writer: Alt+arrows are NOT product keys (contract v3
 # moved the switcher to Cmd), so the host may translate them for the shell.
