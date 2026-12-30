@@ -407,6 +407,88 @@ fn find_indexed_session(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SessionResolutionError {
+    NoneActive,
+    NotFound {
+        requested: String,
+        active: Vec<String>,
+    },
+    Ambiguous {
+        active: Vec<String>,
+    },
+    Io(std::io::ErrorKind),
+}
+
+fn resolve_target_session<FExists, FList>(
+    requested_session_name: Option<String>,
+    env_session_name: Option<String>,
+    exists_fn: FExists,
+    list_fn: FList,
+) -> Result<String, SessionResolutionError>
+where
+    FExists: FnOnce(&str) -> Result<bool, std::io::ErrorKind>,
+    FList: FnOnce() -> Result<Vec<String>, std::io::ErrorKind>,
+{
+    if let Some(requested) = requested_session_name {
+        if exists_fn(&requested).map_err(SessionResolutionError::Io)? {
+            return Ok(requested);
+        }
+        let active = list_fn().map_err(SessionResolutionError::Io)?;
+        return if active.is_empty() {
+            Err(SessionResolutionError::NoneActive)
+        } else {
+            Err(SessionResolutionError::NotFound { requested, active })
+        };
+    }
+
+    let mut active = list_fn().map_err(SessionResolutionError::Io)?;
+    match active.len() {
+        0 => Err(SessionResolutionError::NoneActive),
+        1 => Ok(active.pop().unwrap()),
+        _ => match env_session_name {
+            Some(name) if active.contains(&name) => Ok(name),
+            Some(requested) => Err(SessionResolutionError::NotFound { requested, active }),
+            None => Err(SessionResolutionError::Ambiguous { active }),
+        },
+    }
+}
+
+fn resolve_cli_session(
+    requested_session_name: Option<String>,
+) -> Result<String, SessionResolutionError> {
+    resolve_target_session(
+        requested_session_name,
+        envs::get_session_name().ok(),
+        session_exists,
+        || get_sessions().map(|sessions| sessions.into_iter().map(|(name, _)| name).collect()),
+    )
+}
+
+fn resolve_session_or_exit(
+    requested_session_name: Option<String>,
+    ambiguous_message: &str,
+) -> String {
+    match resolve_cli_session(requested_session_name) {
+        Ok(name) => return name,
+        Err(SessionResolutionError::NoneActive) => eprintln!("There is no active session!"),
+        Err(SessionResolutionError::NotFound { requested, active }) => {
+            eprintln!("Session '{requested}' not found. The following sessions are active:");
+            for name in active {
+                eprintln!("{name}");
+            }
+        },
+        Err(SessionResolutionError::Ambiguous { active }) => {
+            eprintln!("{ambiguous_message}");
+            for name in active {
+                eprintln!("{name}");
+            }
+        },
+        Err(SessionResolutionError::Io(error)) => eprintln!("Error occurred: {error:?}"),
+    }
+    process::exit(1);
+}
+
 /// Client entrypoint for all [`zellij_utils::cli::CliAction`]
 ///
 /// Checks session to send the action to and attaches with client
@@ -416,148 +498,50 @@ pub(crate) fn send_action_to_session(
     config: Option<Config>,
     client_id: Option<u16>,
 ) {
-    match get_active_session() {
-        ActiveSession::None => {
-            eprintln!("There is no active session!");
-            std::process::exit(1);
-        },
-        ActiveSession::One(session_name) => {
-            if let Some(requested_session_name) = requested_session_name
-                && requested_session_name != session_name
-            {
-                eprintln!(
-                    "Session '{}' not found. The following sessions are active:",
-                    requested_session_name
-                );
-                eprintln!("{}", session_name);
-                std::process::exit(1);
-            }
-            attach_with_cli_client(cli_action, &session_name, config, client_id);
-        },
-        ActiveSession::Many => {
-            let existing_sessions: Vec<String> = get_sessions()
-                .unwrap_or_default()
-                .iter()
-                .map(|s| s.0.clone())
-                .collect();
-            if let Some(session_name) = requested_session_name {
-                if existing_sessions.contains(&session_name) {
-                    attach_with_cli_client(cli_action, &session_name, config, client_id);
-                } else {
-                    eprintln!(
-                        "Session '{}' not found. The following sessions are active:",
-                        session_name
-                    );
-                    for existing_session in &existing_sessions {
-                        eprintln!("{}", existing_session);
-                    }
-                    std::process::exit(1);
-                }
-            } else if let Ok(session_name) = envs::get_session_name() {
-                attach_with_cli_client(cli_action, &session_name, config, client_id);
-            } else {
-                eprintln!(
-                    "Please specify the session name to send actions to. The following sessions are active:"
-                );
-                for existing_session in &existing_sessions {
-                    eprintln!("{}", existing_session);
-                }
-                std::process::exit(1);
-            }
-        },
-    };
+    let session_name = resolve_session_or_exit(
+        requested_session_name,
+        "Please specify the session name to send actions to. The following sessions are active:",
+    );
+    attach_with_cli_client(cli_action, &session_name, config, client_id);
 }
 
 pub(crate) fn doctor_routes(requested_session_name: Option<String>, json: bool) -> i32 {
-    let session_name = match get_active_session() {
-        ActiveSession::None => {
+    let session_name = match resolve_cli_session(requested_session_name) {
+        Ok(name) => name,
+        Err(SessionResolutionError::NoneActive) => {
             eprintln!("There is no active session!");
             return 1;
         },
-        ActiveSession::One(session_name) => match requested_session_name {
-            Some(requested) if requested != session_name => {
+        Err(SessionResolutionError::NotFound { requested, active }) => {
+            if let [session_name] = active.as_slice() {
                 eprintln!("Session '{requested}' not found; active session is '{session_name}'");
-                return 1;
-            },
-            _ => session_name,
-        },
-        ActiveSession::Many => {
-            let sessions = get_sessions()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect::<Vec<_>>();
-            match requested_session_name.or_else(|| envs::get_session_name().ok()) {
-                Some(requested) if sessions.contains(&requested) => requested,
-                Some(requested) => {
-                    eprintln!("Session '{requested}' not found");
-                    return 1;
-                },
-                None => {
-                    eprintln!("Please specify --session; multiple sessions are active");
-                    return 1;
-                },
+            } else {
+                eprintln!("Session '{requested}' not found");
             }
+            return 1;
+        },
+        Err(SessionResolutionError::Ambiguous { .. }) => {
+            eprintln!("Please specify --session; multiple sessions are active");
+            return 1;
+        },
+        Err(SessionResolutionError::Io(error)) => {
+            eprintln!("Error occurred: {error:?}");
+            return 1;
         },
     };
     let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
     zellij_client::cli_client::doctor_routes_client(Box::new(os_input), &session_name, json)
 }
+
 pub(crate) fn subscribe_to_session(
     subscribe_cli: zellij_utils::cli::SubscribeCli,
     requested_session_name: Option<String>,
     _config: Option<Config>,
 ) {
-    let session_name = match get_active_session() {
-        ActiveSession::None => {
-            eprintln!("There is no active session!");
-            std::process::exit(1);
-        },
-        ActiveSession::One(session_name) => {
-            if let Some(ref requested) = requested_session_name
-                && *requested != session_name
-            {
-                eprintln!(
-                    "Session '{}' not found. The following sessions are active:",
-                    requested
-                );
-                eprintln!("{}", session_name);
-                std::process::exit(1);
-            }
-            session_name
-        },
-        ActiveSession::Many => {
-            let existing_sessions: Vec<String> = get_sessions()
-                .unwrap_or_default()
-                .iter()
-                .map(|s| s.0.clone())
-                .collect();
-            if let Some(session_name) = requested_session_name {
-                if existing_sessions.contains(&session_name) {
-                    session_name
-                } else {
-                    eprintln!(
-                        "Session '{}' not found. The following sessions are active:",
-                        session_name
-                    );
-                    for existing_session in &existing_sessions {
-                        eprintln!("{}", existing_session);
-                    }
-                    std::process::exit(1);
-                }
-            } else if let Ok(session_name) = envs::get_session_name() {
-                session_name
-            } else {
-                eprintln!(
-                    "Please specify the session name to subscribe to. The following sessions are active:"
-                );
-                for existing_session in &existing_sessions {
-                    eprintln!("{}", existing_session);
-                }
-                std::process::exit(1);
-            }
-        },
-    };
+    let session_name = resolve_session_or_exit(
+        requested_session_name,
+        "Please specify the session name to subscribe to. The following sessions are active:",
+    );
     let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
     zellij_client::cli_client::start_subscribe_client(
         Box::new(os_input),
@@ -1410,5 +1394,119 @@ mod peer_entrypoint_tests {
                 session_name: Some(name), create: false, create_background: false,
                 force_run_commands: false, ..
             }) if name == "project-b"));
+    }
+}
+
+#[cfg(test)]
+mod session_resolution_tests {
+    use super::{SessionResolutionError, resolve_target_session};
+    use std::cell::Cell;
+
+    #[test]
+    fn resolve_target_session_uses_direct_exists_probe_for_named_session_and_single_scan_otherwise()
+    {
+        // 1. Explicit named session that exists: 1 direct exists probe, 0 full directory scans.
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let resolved = resolve_target_session(
+            Some("work".to_string()),
+            None,
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                Ok(name == "work")
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["work".to_string(), "other".to_string()])
+            },
+        );
+        assert_eq!(resolved, Ok("work".to_string()));
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(
+            list_calls.get(),
+            0,
+            "named session hit must never scan all session sockets"
+        );
+
+        // 2. Explicit named session that is missing: 1 direct probe + 1 list for error reporting.
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let missing = resolve_target_session(
+            Some("missing".to_string()),
+            None,
+            |_| {
+                exists_calls.set(exists_calls.get() + 1);
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string(), "beta".to_string()])
+            },
+        );
+        assert_eq!(
+            missing,
+            Err(SessionResolutionError::NotFound {
+                requested: "missing".to_string(),
+                active: vec!["alpha".to_string(), "beta".to_string()],
+            })
+        );
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
+
+        // 3. Explicit named session when zero sessions are active -> NoneActive.
+        let none_active = resolve_target_session(
+            Some("missing".to_string()),
+            None,
+            |_| Ok(false),
+            || Ok(vec![]),
+        );
+        assert_eq!(none_active, Err(SessionResolutionError::NoneActive));
+
+        // 4. Unnamed request with one active session -> single scan, selects it.
+        let list_calls = Cell::new(0usize);
+        let single = resolve_target_session(
+            None,
+            None,
+            |_| unreachable!("unnamed lookup does not call exists"),
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["solo".to_string()])
+            },
+        );
+        assert_eq!(single, Ok("solo".to_string()));
+        assert_eq!(list_calls.get(), 1);
+
+        // 5. Unnamed request with multiple sessions + env fallback -> single scan (never 2).
+        let list_calls = Cell::new(0usize);
+        let from_env = resolve_target_session(
+            None,
+            Some("beta".to_string()),
+            |_| unreachable!("unnamed lookup does not call exists"),
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string(), "beta".to_string()])
+            },
+        );
+        assert_eq!(from_env, Ok("beta".to_string()));
+        assert_eq!(list_calls.get(), 1);
+
+        // 6. Unnamed request with multiple sessions and no env -> Ambiguous in 1 scan.
+        let list_calls = Cell::new(0usize);
+        let ambiguous = resolve_target_session(
+            None,
+            None,
+            |_| unreachable!("unnamed lookup does not call exists"),
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string(), "beta".to_string()])
+            },
+        );
+        assert_eq!(
+            ambiguous,
+            Err(SessionResolutionError::Ambiguous {
+                active: vec!["alpha".to_string(), "beta".to_string()],
+            })
+        );
+        assert_eq!(list_calls.get(), 1);
     }
 }

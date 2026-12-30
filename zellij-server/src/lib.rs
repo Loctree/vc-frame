@@ -796,6 +796,24 @@ fn unblock_server_signals() {
     }
 }
 
+#[cfg(unix)]
+fn wait_for_listener_activity(listener: &interprocess::local_socket::Listener, timeout: Duration) {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let interprocess::local_socket::Listener::UdSocket(uds) = listener;
+    let mut pollfd = libc::pollfd {
+        fd: uds.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: pollfd points to one valid poll descriptor for the duration of the call.
+    let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+    if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+        thread::sleep(timeout);
+    }
+}
+
 pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
     info!("Starting vc-frame server!");
 
@@ -896,6 +914,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                 listener
                     .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)
                     .expect("failed to make session listener recoverable");
+                #[cfg(unix)]
                 let mut listener = listener;
 
                 // On Windows, named pipes are half-duplex, so we need a separate
@@ -933,6 +952,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                                 log::warn!(
                                     "session discovery pathname disappeared; rebound owned endpoint"
                                 );
+                                continue;
                             },
                             Ok(None) => {},
                             Err(error) => {
@@ -947,7 +967,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                                     consecutive_connection_errors.saturating_add(1);
                             },
                         }
-                        thread::sleep(std::time::Duration::from_millis(100));
+                        wait_for_listener_activity(&listener, Duration::from_millis(100));
                         continue;
                     }
                     match stream {
@@ -2959,5 +2979,41 @@ mod session_state_tests {
             after.contains(Signal::SIGUSR2),
             "unrelated blocked signals must remain untouched"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_listener_activity_wakes_immediately_on_incoming_connection() {
+        use interprocess::local_socket::{ListenerNonblockingMode, prelude::*};
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let socket = dir.path().join("poll-wake.sock");
+        let listener = zellij_utils::consts::ipc_bind(&socket).expect("bind listener");
+        listener
+            .set_nonblocking(ListenerNonblockingMode::Accept)
+            .expect("nonblocking accept");
+
+        let connect_socket = socket.clone();
+        let connector = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let _stream =
+                zellij_utils::consts::ipc_connect_timeout(&connect_socket, Duration::from_secs(1))
+                    .expect("connect to listener");
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let started = Instant::now();
+        wait_for_listener_activity(&listener, Duration::from_secs(2));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "listener poll must wake immediately on client connect instead of sleeping (waited {elapsed:?})"
+        );
+        assert!(
+            listener.accept().is_ok(),
+            "woken listener must immediately accept the pending connection"
+        );
+        connector.join().expect("connector thread");
     }
 }

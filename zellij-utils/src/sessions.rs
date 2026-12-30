@@ -1,3 +1,5 @@
+#[cfg(any(unix, windows))]
+use crate::ipc::{IpcReceiverWithContext, ServerToClientMsg};
 use crate::{
     consts::{
         ZELLIJ_SESSION_INFO_CACHE_DIR, ZELLIJ_SOCK_DIR, is_ipc_socket,
@@ -5,13 +7,13 @@ use crate::{
     },
     envs,
     input::layout::Layout,
-    ipc::{ClientToServerMsg, IpcReceiverWithContext, IpcSenderWithContext, ServerToClientMsg},
+    ipc::{ClientToServerMsg, IpcSenderWithContext},
 };
 use anyhow;
 use humantime::format_duration;
 use lev_distance::find_best_match_for_name;
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use std::{fs, io, process};
 
 #[cfg(any(windows, test))]
@@ -33,31 +35,87 @@ use std::{
 };
 
 pub fn get_sessions() -> Result<Vec<(String, Duration)>, io::ErrorKind> {
-    match fs::read_dir(&*ZELLIJ_SOCK_DIR) {
-        Ok(files) => {
-            let mut sessions = Vec::new();
-            files.for_each(|file| {
-                if let Ok(file) = file {
-                    let file_name = file.file_name().into_string().unwrap();
-                    // try to get creation time, fall back to modification time on platforms where it's not supported (e.g., musl)
-                    // for session creation time these are almost always identical (notable
-                    // exceptions are session name changes)
-                    let ctime = std::fs::metadata(file.path())
-                        .ok()
-                        .and_then(|f| f.created().ok().or_else(|| f.modified().ok()))
-                        .and_then(|d| d.elapsed().ok())
-                        .unwrap_or_default();
-                    let duration = Duration::from_secs(ctime.as_secs());
-                    if is_ipc_socket(&file.file_type().unwrap()) && assert_socket(&file_name) {
-                        sessions.push((file_name, duration));
-                    }
-                }
-            });
-            Ok(sessions)
-        },
-        Err(err) if io::ErrorKind::NotFound != err.kind() => Err(err.kind()),
-        Err(_) => Ok(Vec::with_capacity(0)),
+    list_live_sessions_in_dir(&ZELLIJ_SOCK_DIR, SESSION_PROBE_TIMEOUT)
+}
+
+fn socket_candidates(
+    sock_dir: &std::path::Path,
+) -> io::Result<impl Iterator<Item = (String, fs::DirEntry)>> {
+    let files = match fs::read_dir(sock_dir) {
+        Ok(files) => Some(files),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    Ok(files.into_iter().flatten().filter_map(|file| {
+        let file = file.ok()?;
+        if !is_ipc_socket(&file.file_type().ok()?) {
+            return None;
+        }
+        Some((file.file_name().into_string().ok()?, file))
+    }))
+}
+
+fn list_live_sessions_in_dir(
+    sock_dir: &std::path::Path,
+    probe_timeout: Duration,
+) -> Result<Vec<(String, Duration)>, io::ErrorKind> {
+    let candidates = socket_candidates(sock_dir)
+        .map_err(|err| err.kind())?
+        .map(|(name, file)| {
+            // Creation time is unavailable on some platforms, including musl.
+            let age = file
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.created().or_else(|_| meta.modified()).ok())
+                .and_then(|time| time.elapsed().ok())
+                .unwrap_or_default();
+            (name, Duration::from_secs(age.as_secs()))
+        })
+        .collect();
+    Ok(filter_live_socket_entries(candidates, |name| {
+        assert_socket_at_path(&sock_dir.join(name), probe_timeout)
+    }))
+}
+
+fn filter_live_socket_entries<T: Sync>(
+    mut candidates: Vec<(String, T)>,
+    probe: impl Fn(&str) -> bool + Sync,
+) -> Vec<(String, T)> {
+    const MAX_PROBES: usize = 16;
+    if candidates.len() <= 1 {
+        candidates.retain(|(name, _)| probe(name));
+        return candidates;
     }
+
+    // Reserve one result slot per entry so slow replies cannot reorder sessions.
+    let mut live = vec![false; candidates.len()];
+    {
+        let pending = std::sync::Mutex::new(candidates.iter().zip(&mut live));
+        let worker = || loop {
+            let next = pending.lock().unwrap().next();
+            let Some(((name, _), result)) = next else {
+                break;
+            };
+            *result = probe(name);
+        };
+        std::thread::scope(|scope| {
+            // The caller drains any remaining work even if the OS refuses new threads.
+            for _ in 1..candidates.len().min(MAX_PROBES) {
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, worker)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            worker();
+        });
+    }
+    candidates
+        .into_iter()
+        .zip(live)
+        .filter_map(|(entry, live)| live.then_some(entry))
+        .collect()
 }
 
 pub fn get_resurrectable_sessions() -> Vec<(String, Duration)> {
@@ -135,33 +193,20 @@ pub fn get_resurrectable_session_names() -> Vec<String> {
 }
 
 pub fn get_sessions_sorted_by_mtime() -> anyhow::Result<Vec<String>> {
-    match fs::read_dir(&*ZELLIJ_SOCK_DIR) {
-        Ok(files) => {
-            let mut sessions_with_mtime: Vec<(String, SystemTime)> = Vec::new();
-            for file in files {
-                let file = file?;
-                let file_name = file.file_name().into_string().unwrap();
-                let file_modified_at = file.metadata()?.modified()?;
-                if is_ipc_socket(&file.file_type()?) && assert_socket(&file_name) {
-                    sessions_with_mtime.push((file_name, file_modified_at));
-                }
-            }
-            sessions_with_mtime.sort_by_key(|x| x.1); // the oldest one will be the first
-
-            let sessions = sessions_with_mtime.iter().map(|x| x.0.clone()).collect();
-            Ok(sessions)
-        },
-        Err(err) if io::ErrorKind::NotFound != err.kind() => Err(err.into()),
-        Err(_) => Ok(Vec::with_capacity(0)),
+    let mut candidates = Vec::new();
+    for (name, file) in socket_candidates(&ZELLIJ_SOCK_DIR)? {
+        match file.metadata().and_then(|meta| meta.modified()) {
+            Ok(mtime) => candidates.push((name, mtime)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+            Err(err) => return Err(err.into()),
+        }
     }
+    let mut sessions = filter_live_socket_entries(candidates, assert_socket);
+    sessions.sort_by_key(|(_, mtime)| *mtime);
+    Ok(sessions.into_iter().map(|(name, _)| name).collect())
 }
 
-/// Probe a session socket to check if a server is alive.
-///
-/// On Unix, connects and sends a `ConnStatus` message to verify the server responds.
-/// On Windows, reads the server PID from the marker file and checks process liveness.
-#[cfg(unix)]
-const SESSION_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const SESSION_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 const KILL_SESSION_ACK_TIMEOUT: Duration = Duration::from_secs(6);
 
 async fn await_kill_session_ack(
@@ -198,12 +243,16 @@ fn probe_socket_stream(stream: interprocess::local_socket::Stream, timeout: Dura
     )
 }
 
-#[cfg(unix)]
 fn assert_socket(name: &str) -> bool {
+    assert_socket_at_path(&ZELLIJ_SOCK_DIR.join(name), SESSION_PROBE_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn assert_socket_at_path(path: &Path, timeout: Duration) -> bool {
     use crate::consts::ipc_connect_timeout;
-    let path = &*ZELLIJ_SOCK_DIR.join(name);
-    match ipc_connect_timeout(path, SESSION_PROBE_TIMEOUT) {
-        Ok(stream) => probe_socket_stream(stream, SESSION_PROBE_TIMEOUT),
+
+    match ipc_connect_timeout(path, timeout) {
+        Ok(stream) => probe_socket_stream(stream, timeout),
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
             // A server may be between stale cleanup and bind while holding the
             // ownership lease. Discovery is allowed to hide that not-yet-live
@@ -218,13 +267,12 @@ fn assert_socket(name: &str) -> bool {
 /// On Windows, queries the marker's process and cleans up confirmed dead
 /// markers. An inconclusive process query must preserve the marker.
 #[cfg(windows)]
-fn assert_socket(name: &str) -> bool {
-    let path = &*ZELLIJ_SOCK_DIR.join(name);
+fn assert_socket_at_path(path: &std::path::Path, _timeout: Duration) -> bool {
     windows_ownership::assert_socket(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn assert_socket(_name: &str) -> bool {
+fn assert_socket_at_path(_path: &std::path::Path, _timeout: Duration) -> bool {
     true
 }
 
@@ -247,9 +295,8 @@ pub enum SocketOwnership {
     Unknown(String),
 }
 
-/// Deadline for the ownership probe. Longer than `SESSION_PROBE_TIMEOUT`
-/// because the answer decides whether another server gets evicted, and the
-/// call happens exactly once per server start.
+/// Ownership is checked separately from discovery because it determines whether
+/// another server may reclaim the path.
 #[cfg(unix)]
 pub const SOCKET_OWNERSHIP_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
 
@@ -1192,6 +1239,164 @@ mod session_probe_timeout_tests {
             "a missing socket should return its transport error without panicking outside Tokio"
         );
     }
+
+    #[test]
+    fn session_probe_timeout_survives_busy_server_beyond_legacy_250ms() {
+        assert!(
+            SESSION_PROBE_TIMEOUT >= Duration::from_millis(1000),
+            "discovery probe deadline must tolerate momentary server load beyond 250ms"
+        );
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let socket = dir.path().join("busy-reply.sock");
+        let listener = ListenerOptions::new()
+            .name(socket.as_path().to_fs_name::<GenericFilePath>().unwrap())
+            .create_sync()
+            .expect("bind delayed socket");
+
+        let server = std::thread::spawn(move || {
+            let stream = listener
+                .incoming()
+                .next()
+                .expect("incoming connection")
+                .expect("accept delayed client");
+            let mut receiver: IpcReceiverWithContext<ClientToServerMsg> =
+                IpcReceiverWithContext::new(stream);
+            let mut sender: IpcSenderWithContext<ServerToClientMsg> =
+                receiver.try_get_sender().expect("reply sender");
+            let _ = receiver.recv_client_msg();
+            std::thread::sleep(Duration::from_millis(350));
+            sender
+                .send_server_msg(ServerToClientMsg::Connected)
+                .expect("send Connected");
+        });
+
+        assert!(
+            assert_socket_at_path(&socket, SESSION_PROBE_TIMEOUT),
+            "a live server replying in 350ms must not vanish from session discovery"
+        );
+        server.join().expect("delayed server thread");
+    }
+
+    #[test]
+    fn session_exists_in_dir_probes_only_the_requested_socket_ignoring_silent_siblings() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let healthy_path = dir.path().join("healthy");
+        let silent_path = dir.path().join("silent-hang");
+
+        let healthy_listener = ListenerOptions::new()
+            .name(
+                healthy_path
+                    .as_path()
+                    .to_fs_name::<GenericFilePath>()
+                    .unwrap(),
+            )
+            .create_sync()
+            .expect("bind healthy socket");
+        let silent_listener = ListenerOptions::new()
+            .name(
+                silent_path
+                    .as_path()
+                    .to_fs_name::<GenericFilePath>()
+                    .unwrap(),
+            )
+            .create_sync()
+            .expect("bind silent socket");
+
+        let healthy_server = std::thread::spawn(move || {
+            let stream = healthy_listener
+                .incoming()
+                .next()
+                .expect("healthy incoming")
+                .expect("accept healthy");
+            let mut receiver: IpcReceiverWithContext<ClientToServerMsg> =
+                IpcReceiverWithContext::new(stream);
+            let mut sender: IpcSenderWithContext<ServerToClientMsg> =
+                receiver.try_get_sender().expect("healthy sender");
+            let _ = receiver.recv_client_msg();
+            sender
+                .send_server_msg(ServerToClientMsg::Connected)
+                .expect("send Connected");
+        });
+
+        let started = Instant::now();
+        let found = session_exists_in_dir(dir.path(), "healthy").expect("direct lookup");
+        let elapsed = started.elapsed();
+
+        assert!(found, "healthy named session must be found directly");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "direct named lookup must not stall on unrelated silent sibling sockets (took {elapsed:?})"
+        );
+        assert_eq!(
+            session_exists_in_dir(dir.path(), "../escape"),
+            Ok(false),
+            "invalid session name must fail closed without probing outside root"
+        );
+
+        healthy_server.join().expect("healthy server thread");
+        drop(silent_listener);
+    }
+
+    #[test]
+    fn list_live_sessions_in_dir_probes_sockets_concurrently_without_multiplying_timeout() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let healthy_path = dir.path().join("healthy");
+        let healthy_listener = ListenerOptions::new()
+            .name(
+                healthy_path
+                    .as_path()
+                    .to_fs_name::<GenericFilePath>()
+                    .unwrap(),
+            )
+            .create_sync()
+            .expect("bind healthy socket");
+        let healthy_server = std::thread::spawn(move || {
+            let stream = healthy_listener
+                .incoming()
+                .next()
+                .expect("healthy incoming")
+                .expect("accept healthy");
+            let mut receiver: IpcReceiverWithContext<ClientToServerMsg> =
+                IpcReceiverWithContext::new(stream);
+            let mut sender: IpcSenderWithContext<ServerToClientMsg> =
+                receiver.try_get_sender().expect("healthy sender");
+            let _ = receiver.recv_client_msg();
+            sender
+                .send_server_msg(ServerToClientMsg::Connected)
+                .expect("send Connected");
+        });
+
+        let mut silent_listeners = Vec::new();
+        for index in 0..3 {
+            let silent_path = dir.path().join(format!("hang-{index}"));
+            let listener = ListenerOptions::new()
+                .name(
+                    silent_path
+                        .as_path()
+                        .to_fs_name::<GenericFilePath>()
+                        .unwrap(),
+                )
+                .create_sync()
+                .expect("bind silent sibling");
+            silent_listeners.push(listener);
+        }
+
+        let probe_timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        let sessions = list_live_sessions_in_dir(dir.path(), probe_timeout).expect("list sessions");
+        let elapsed = started.elapsed();
+
+        let names: Vec<String> = sessions.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, vec!["healthy".to_string()]);
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "3 silent sockets with 200ms timeout must be probed concurrently, not serially (took {elapsed:?})"
+        );
+
+        healthy_server.join().expect("healthy server thread");
+        drop(silent_listeners);
+    }
 }
 
 pub fn print_sessions(
@@ -1435,10 +1640,22 @@ pub fn match_session_name(prefix: &str) -> Result<SessionNameMatch, io::ErrorKin
 }
 
 pub fn session_exists(name: &str) -> Result<bool, io::ErrorKind> {
-    match match_session_name(name) {
-        Ok(SessionNameMatch::Exact(_)) => Ok(true),
-        Ok(_) => Ok(false),
-        Err(e) => Err(e),
+    session_exists_in_dir(&ZELLIJ_SOCK_DIR, name)
+}
+
+fn session_exists_in_dir(sock_dir: &std::path::Path, name: &str) -> Result<bool, io::ErrorKind> {
+    if validate_session_name(name).is_err() {
+        return Ok(false);
+    }
+    let path = sock_dir.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => Ok(is_ipc_socket(&metadata.file_type())
+            && assert_socket_at_path(&path, SESSION_PROBE_TIMEOUT)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::metadata(sock_dir) {
+            Err(dir_err) if dir_err.kind() != io::ErrorKind::NotFound => Err(dir_err.kind()),
+            _ => Ok(false),
+        },
+        Err(err) => Err(err.kind()),
     }
 }
 
