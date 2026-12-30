@@ -407,6 +407,97 @@ fn find_indexed_session(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SessionResolutionError {
+    NoneActive,
+    NotFound {
+        requested: String,
+        active: Vec<String>,
+    },
+    Ambiguous {
+        active: Vec<String>,
+    },
+    Io(std::io::ErrorKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvSessionFallback {
+    AllowUnlisted,
+    RequireListed,
+}
+
+fn resolve_target_session<FExists, FList>(
+    requested_session_name: Option<String>,
+    env_session_name: Option<String>,
+    env_fallback: EnvSessionFallback,
+    exists_fn: FExists,
+    list_fn: FList,
+) -> Result<String, SessionResolutionError>
+where
+    FExists: FnOnce(&str) -> Result<bool, std::io::ErrorKind>,
+    FList: FnOnce() -> Result<Vec<String>, std::io::ErrorKind>,
+{
+    let allow_unlisted =
+        requested_session_name.is_none() && env_fallback == EnvSessionFallback::AllowUnlisted;
+    if let Some(requested) = requested_session_name.or(env_session_name) {
+        if exists_fn(&requested).map_err(SessionResolutionError::Io)? {
+            return Ok(requested);
+        }
+        let active = list_fn().map_err(SessionResolutionError::Io)?;
+        return if active.is_empty() {
+            Err(SessionResolutionError::NoneActive)
+        } else if active.contains(&requested) || allow_unlisted {
+            Ok(requested)
+        } else {
+            Err(SessionResolutionError::NotFound { requested, active })
+        };
+    }
+
+    let mut active = list_fn().map_err(SessionResolutionError::Io)?;
+    match active.len() {
+        0 => Err(SessionResolutionError::NoneActive),
+        1 => Ok(active.pop().unwrap()),
+        _ => Err(SessionResolutionError::Ambiguous { active }),
+    }
+}
+
+fn resolve_cli_session(
+    requested_session_name: Option<String>,
+    env_fallback: EnvSessionFallback,
+) -> Result<String, SessionResolutionError> {
+    resolve_target_session(
+        requested_session_name,
+        envs::get_session_name().ok(),
+        env_fallback,
+        session_exists,
+        || get_sessions().map(|sessions| sessions.into_iter().map(|(name, _)| name).collect()),
+    )
+}
+
+fn resolve_session_or_exit(
+    requested_session_name: Option<String>,
+    ambiguous_message: &str,
+) -> String {
+    match resolve_cli_session(requested_session_name, EnvSessionFallback::AllowUnlisted) {
+        Ok(name) => return name,
+        Err(SessionResolutionError::NoneActive) => eprintln!("There is no active session!"),
+        Err(SessionResolutionError::NotFound { requested, active }) => {
+            eprintln!("Session '{requested}' not found. The following sessions are active:");
+            for name in active {
+                eprintln!("{name}");
+            }
+        },
+        Err(SessionResolutionError::Ambiguous { active }) => {
+            eprintln!("{ambiguous_message}");
+            for name in active {
+                eprintln!("{name}");
+            }
+        },
+        Err(SessionResolutionError::Io(error)) => eprintln!("Error occurred: {error:?}"),
+    }
+    process::exit(1);
+}
+
 /// Client entrypoint for all [`zellij_utils::cli::CliAction`]
 ///
 /// Checks session to send the action to and attaches with client
@@ -416,148 +507,51 @@ pub(crate) fn send_action_to_session(
     config: Option<Config>,
     client_id: Option<u16>,
 ) {
-    match get_active_session() {
-        ActiveSession::None => {
-            eprintln!("There is no active session!");
-            std::process::exit(1);
-        },
-        ActiveSession::One(session_name) => {
-            if let Some(requested_session_name) = requested_session_name
-                && requested_session_name != session_name
-            {
-                eprintln!(
-                    "Session '{}' not found. The following sessions are active:",
-                    requested_session_name
-                );
-                eprintln!("{}", session_name);
-                std::process::exit(1);
-            }
-            attach_with_cli_client(cli_action, &session_name, config, client_id);
-        },
-        ActiveSession::Many => {
-            let existing_sessions: Vec<String> = get_sessions()
-                .unwrap_or_default()
-                .iter()
-                .map(|s| s.0.clone())
-                .collect();
-            if let Some(session_name) = requested_session_name {
-                if existing_sessions.contains(&session_name) {
-                    attach_with_cli_client(cli_action, &session_name, config, client_id);
-                } else {
-                    eprintln!(
-                        "Session '{}' not found. The following sessions are active:",
-                        session_name
-                    );
-                    for existing_session in &existing_sessions {
-                        eprintln!("{}", existing_session);
-                    }
-                    std::process::exit(1);
-                }
-            } else if let Ok(session_name) = envs::get_session_name() {
-                attach_with_cli_client(cli_action, &session_name, config, client_id);
-            } else {
-                eprintln!(
-                    "Please specify the session name to send actions to. The following sessions are active:"
-                );
-                for existing_session in &existing_sessions {
-                    eprintln!("{}", existing_session);
-                }
-                std::process::exit(1);
-            }
-        },
-    };
+    let session_name = resolve_session_or_exit(
+        requested_session_name,
+        "Please specify the session name to send actions to. The following sessions are active:",
+    );
+    attach_with_cli_client(cli_action, &session_name, config, client_id);
 }
 
 pub(crate) fn doctor_routes(requested_session_name: Option<String>, json: bool) -> i32 {
-    let session_name = match get_active_session() {
-        ActiveSession::None => {
+    let resolution = resolve_cli_session(requested_session_name, EnvSessionFallback::RequireListed);
+    let session_name = match resolution {
+        Ok(name) => name,
+        Err(SessionResolutionError::NoneActive) => {
             eprintln!("There is no active session!");
             return 1;
         },
-        ActiveSession::One(session_name) => match requested_session_name {
-            Some(requested) if requested != session_name => {
+        Err(SessionResolutionError::NotFound { requested, active }) => {
+            if let [session_name] = active.as_slice() {
                 eprintln!("Session '{requested}' not found; active session is '{session_name}'");
-                return 1;
-            },
-            _ => session_name,
-        },
-        ActiveSession::Many => {
-            let sessions = get_sessions()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect::<Vec<_>>();
-            match requested_session_name.or_else(|| envs::get_session_name().ok()) {
-                Some(requested) if sessions.contains(&requested) => requested,
-                Some(requested) => {
-                    eprintln!("Session '{requested}' not found");
-                    return 1;
-                },
-                None => {
-                    eprintln!("Please specify --session; multiple sessions are active");
-                    return 1;
-                },
+            } else {
+                eprintln!("Session '{requested}' not found");
             }
+            return 1;
+        },
+        Err(SessionResolutionError::Ambiguous { .. }) => {
+            eprintln!("Please specify --session; multiple sessions are active");
+            return 1;
+        },
+        Err(SessionResolutionError::Io(error)) => {
+            eprintln!("Error occurred: {error:?}");
+            return 1;
         },
     };
     let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
     zellij_client::cli_client::doctor_routes_client(Box::new(os_input), &session_name, json)
 }
+
 pub(crate) fn subscribe_to_session(
     subscribe_cli: zellij_utils::cli::SubscribeCli,
     requested_session_name: Option<String>,
     _config: Option<Config>,
 ) {
-    let session_name = match get_active_session() {
-        ActiveSession::None => {
-            eprintln!("There is no active session!");
-            std::process::exit(1);
-        },
-        ActiveSession::One(session_name) => {
-            if let Some(ref requested) = requested_session_name
-                && *requested != session_name
-            {
-                eprintln!(
-                    "Session '{}' not found. The following sessions are active:",
-                    requested
-                );
-                eprintln!("{}", session_name);
-                std::process::exit(1);
-            }
-            session_name
-        },
-        ActiveSession::Many => {
-            let existing_sessions: Vec<String> = get_sessions()
-                .unwrap_or_default()
-                .iter()
-                .map(|s| s.0.clone())
-                .collect();
-            if let Some(session_name) = requested_session_name {
-                if existing_sessions.contains(&session_name) {
-                    session_name
-                } else {
-                    eprintln!(
-                        "Session '{}' not found. The following sessions are active:",
-                        session_name
-                    );
-                    for existing_session in &existing_sessions {
-                        eprintln!("{}", existing_session);
-                    }
-                    std::process::exit(1);
-                }
-            } else if let Ok(session_name) = envs::get_session_name() {
-                session_name
-            } else {
-                eprintln!(
-                    "Please specify the session name to subscribe to. The following sessions are active:"
-                );
-                for existing_session in &existing_sessions {
-                    eprintln!("{}", existing_session);
-                }
-                std::process::exit(1);
-            }
-        },
-    };
+    let session_name = resolve_session_or_exit(
+        requested_session_name,
+        "Please specify the session name to subscribe to. The following sessions are active:",
+    );
     let os_input = get_os_input(zellij_client::os_input_output::get_cli_client_os_input);
     zellij_client::cli_client::start_subscribe_client(
         Box::new(os_input),
@@ -1410,5 +1404,268 @@ mod peer_entrypoint_tests {
                 session_name: Some(name), create: false, create_background: false,
                 force_run_commands: false, ..
             }) if name == "project-b"));
+    }
+}
+
+#[cfg(test)]
+mod session_resolution_tests {
+    use super::{EnvSessionFallback, SessionResolutionError, resolve_target_session};
+    use std::cell::Cell;
+
+    #[test]
+    fn resolve_target_session_uses_direct_exists_probe_for_named_session_and_single_scan_otherwise()
+    {
+        // 1. Explicit named session that exists: 1 direct exists probe, 0 full directory scans.
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let resolved = resolve_target_session(
+            Some("work".to_string()),
+            None,
+            EnvSessionFallback::AllowUnlisted,
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                Ok(name == "work")
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["work".to_string(), "other".to_string()])
+            },
+        );
+        assert_eq!(resolved, Ok("work".to_string()));
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(
+            list_calls.get(),
+            0,
+            "named session hit must never scan all session sockets"
+        );
+
+        // 2. Explicit named session that is missing: 1 direct probe + 1 list for error reporting.
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let missing = resolve_target_session(
+            Some("missing".to_string()),
+            None,
+            EnvSessionFallback::AllowUnlisted,
+            |_| {
+                exists_calls.set(exists_calls.get() + 1);
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string(), "beta".to_string()])
+            },
+        );
+        assert_eq!(
+            missing,
+            Err(SessionResolutionError::NotFound {
+                requested: "missing".to_string(),
+                active: vec!["alpha".to_string(), "beta".to_string()],
+            })
+        );
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
+
+        // 3. Explicit named session when zero sessions are active -> NoneActive.
+        let none_active = resolve_target_session(
+            Some("missing".to_string()),
+            None,
+            EnvSessionFallback::AllowUnlisted,
+            |_| Ok(false),
+            || Ok(vec![]),
+        );
+        assert_eq!(none_active, Err(SessionResolutionError::NoneActive));
+
+        // 4. Unnamed request with no env and one active session -> single scan, selects it.
+        let list_calls = Cell::new(0usize);
+        let single = resolve_target_session(
+            None,
+            None,
+            EnvSessionFallback::AllowUnlisted,
+            |_| unreachable!("unnamed lookup without env does not call exists"),
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["solo".to_string()])
+            },
+        );
+        assert_eq!(single, Ok("solo".to_string()));
+        assert_eq!(list_calls.get(), 1);
+
+        // 5. Unnamed request with multiple sessions and no env -> Ambiguous in 1 scan.
+        let list_calls = Cell::new(0usize);
+        let ambiguous = resolve_target_session(
+            None,
+            None,
+            EnvSessionFallback::AllowUnlisted,
+            |_| unreachable!("unnamed lookup without env does not call exists"),
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string(), "beta".to_string()])
+            },
+        );
+        assert_eq!(
+            ambiguous,
+            Err(SessionResolutionError::Ambiguous {
+                active: vec!["alpha".to_string(), "beta".to_string()],
+            })
+        );
+        assert_eq!(list_calls.get(), 1);
+    }
+
+    #[test]
+    fn resolve_target_session_probes_env_session_directly_without_listing() {
+        for fallback in [
+            EnvSessionFallback::AllowUnlisted,
+            EnvSessionFallback::RequireListed,
+        ] {
+            let exists_calls = Cell::new(0usize);
+            let list_calls = Cell::new(0usize);
+            let resolved = resolve_target_session(
+                None,
+                Some("beta".to_string()),
+                fallback,
+                |name| {
+                    exists_calls.set(exists_calls.get() + 1);
+                    Ok(name == "beta")
+                },
+                || {
+                    list_calls.set(list_calls.get() + 1);
+                    Ok(vec!["alpha".to_string(), "beta".to_string()])
+                },
+            );
+            assert_eq!(resolved, Ok("beta".to_string()));
+            assert_eq!(exists_calls.get(), 1);
+            assert_eq!(
+                list_calls.get(),
+                0,
+                "live env session probe must not scan sibling sockets"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_target_session_handles_silent_env_session_fallback_for_action_and_doctor() {
+        // 1. Env session silent, multiple other sessions live:
+        //    - action/subscribe (AllowUnlisted) still connects to env session ("beta")
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let action_resolved = resolve_target_session(
+            None,
+            Some("beta".to_string()),
+            EnvSessionFallback::AllowUnlisted,
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                assert_eq!(name, "beta");
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string(), "gamma".to_string()])
+            },
+        );
+        assert_eq!(action_resolved, Ok("beta".to_string()));
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
+
+        //    - doctor_routes (RequireListed) reports NotFound
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let doctor_resolved = resolve_target_session(
+            None,
+            Some("beta".to_string()),
+            EnvSessionFallback::RequireListed,
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                assert_eq!(name, "beta");
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string(), "gamma".to_string()])
+            },
+        );
+        assert_eq!(
+            doctor_resolved,
+            Err(SessionResolutionError::NotFound {
+                requested: "beta".to_string(),
+                active: vec!["alpha".to_string(), "gamma".to_string()],
+            })
+        );
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
+
+        // 2. Env session silent, exactly one OTHER live session exists:
+        //    never silently route a command into another unrelated session!
+        //    - action/subscribe (AllowUnlisted) returns own env session ("beta")
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let action_single_other = resolve_target_session(
+            None,
+            Some("beta".to_string()),
+            EnvSessionFallback::AllowUnlisted,
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                assert_eq!(name, "beta");
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string()])
+            },
+        );
+        assert_eq!(action_single_other, Ok("beta".to_string()));
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
+
+        //    - doctor_routes (RequireListed) reports NotFound against the single active session
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let doctor_single_other = resolve_target_session(
+            None,
+            Some("beta".to_string()),
+            EnvSessionFallback::RequireListed,
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                assert_eq!(name, "beta");
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string()])
+            },
+        );
+        assert_eq!(
+            doctor_single_other,
+            Err(SessionResolutionError::NotFound {
+                requested: "beta".to_string(),
+                active: vec!["alpha".to_string()],
+            })
+        );
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
+
+        // 3. Env session silent, zero live sessions exist -> NoneActive.
+        for fallback in [
+            EnvSessionFallback::AllowUnlisted,
+            EnvSessionFallback::RequireListed,
+        ] {
+            let resolved = resolve_target_session(
+                None,
+                Some("beta".to_string()),
+                fallback,
+                |_| Ok(false),
+                || Ok(vec![]),
+            );
+            assert_eq!(resolved, Err(SessionResolutionError::NoneActive));
+        }
+
+        // 4. Env session missed initial direct probe but appeared during list scan -> selects it.
+        let recovered = resolve_target_session(
+            None,
+            Some("beta".to_string()),
+            EnvSessionFallback::RequireListed,
+            |_| Ok(false),
+            || Ok(vec!["alpha".to_string(), "beta".to_string()]),
+        );
+        assert_eq!(recovered, Ok("beta".to_string()));
     }
 }

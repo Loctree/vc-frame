@@ -14,12 +14,13 @@ use crate::{
     screen::{DumpScreenTargetIdentity, ScreenInstruction},
     session_layout_metadata::SessionLayoutMetadata,
 };
+use channels::SenderWithContext;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use zellij_utils::{
-    channels::SenderWithContext,
+    channels,
     data::{
         BareKey, ConnectToSession, Direction, Event, InputMode, KeyModifier, ListPanesResponse,
         ListTabsResponse, NewPanePlacement, PaneListEntry, ResizeStrategy, TabInfo,
@@ -2547,7 +2548,7 @@ fn normalize_route_caller(value: &str) -> String {
 pub(crate) fn route_thread_main(
     session_data: Arc<RwLock<Option<SessionMetaData>>>,
     session_state: Arc<RwLock<SessionState>>,
-    os_input: Box<dyn ServerOsApi>,
+    mut os_input: Box<dyn ServerOsApi>,
     to_server: SenderWithContext<ServerInstruction>,
     mut receiver: IpcReceiverWithContext<ClientToServerMsg>,
     client_id: ClientId,
@@ -2562,6 +2563,22 @@ pub(crate) fn route_thread_main(
             ClientReceiveOutcome::Message(instruction, err_ctx) => {
                 let instruction = *instruction;
                 err_ctx.update_thread_ctx();
+                // Probes and late messages must bypass the metadata lock and server queue.
+                let shutting_down = session_state
+                    .read()
+                    .map(|state| state.is_shutting_down())
+                    .unwrap_or(true);
+                if shutting_down || matches!(instruction, ClientToServerMsg::ConnStatus) {
+                    if !shutting_down {
+                        // The mailbox drains the reply after its producer drops.
+                        let _ = os_input.send_to_client(client_id, ServerToClientMsg::Connected);
+                    }
+                    let _ = os_input.remove_client(client_id);
+                    let mut state = session_state.write().unwrap_or_else(|err| err.into_inner());
+                    state.remove_client(client_id);
+                    state.remove_watcher(client_id);
+                    return Ok(());
+                }
                 let mut handle_instruction = |instruction: ClientToServerMsg,
                                               mut retry_queue: Option<
                     &mut VecDeque<ClientToServerMsg>,
@@ -5295,5 +5312,209 @@ mod tests {
                 "{variant} named no directory, so the PTY still fills it from the pane the caller was looking at"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conn_status_replies_immediately_when_to_server_channel_is_full_and_session_uninitialized() {
+        use crate::os_input_output::{ServerOsApi, get_server_os_input};
+        use interprocess::local_socket::{GenericFilePath, ListenerOptions, prelude::*};
+        use zellij_utils::ipc::{IpcReceiverWithContext, IpcSenderWithContext};
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let socket = dir.path().join("conn-status-fast.sock");
+        let listener = ListenerOptions::new()
+            .name(socket.as_path().to_fs_name::<GenericFilePath>().unwrap())
+            .create_sync()
+            .expect("bind socket");
+
+        let client_stream =
+            zellij_utils::consts::ipc_connect_timeout(&socket, Duration::from_secs(1))
+                .expect("connect client");
+        client_stream
+            .set_recv_timeout(Some(Duration::from_millis(500)))
+            .expect("set recv timeout");
+        client_stream
+            .set_send_timeout(Some(Duration::from_millis(500)))
+            .expect("set send timeout");
+        let server_stream = listener
+            .incoming()
+            .next()
+            .expect("accept incoming")
+            .expect("server stream");
+
+        let mut os_input: Box<dyn ServerOsApi> =
+            Box::new(get_server_os_input().expect("server os input"));
+        let session_data: Arc<RwLock<Option<SessionMetaData>>> = Arc::new(RwLock::new(None));
+        let session_state = Arc::new(RwLock::new(SessionState::new()));
+        let client_id = session_state.write().unwrap().new_client();
+        let receiver = os_input
+            .new_client(client_id, server_stream)
+            .expect("register probe client");
+
+        // Saturate a bounded(1) server channel so any send to `start_server` blocks.
+        let (server_tx, server_rx) = channels::bounded(1);
+        let to_server = SenderWithContext::new(server_tx);
+        to_server
+            .send(ServerInstruction::UnblockInputThread)
+            .expect("fill bounded channel");
+
+        let route_state = session_state.clone();
+        let route_handle = thread::spawn(move || {
+            route_thread_main(
+                session_data,
+                route_state,
+                os_input,
+                to_server,
+                receiver,
+                client_id,
+            )
+            .expect("route thread handles ConnStatus cleanly");
+        });
+
+        let mut client_sender: IpcSenderWithContext<ClientToServerMsg> =
+            IpcSenderWithContext::new(client_stream);
+        client_sender
+            .send_client_msg(ClientToServerMsg::ConnStatus)
+            .expect("send ConnStatus");
+        let mut client_receiver: IpcReceiverWithContext<ServerToClientMsg> =
+            client_sender.get_receiver();
+        let reply = client_receiver.recv_server_msg();
+        assert!(
+            matches!(reply, Some((ServerToClientMsg::Connected, _))),
+            "ConnStatus must reply Connected immediately even when to_server is saturated, got {reply:?}"
+        );
+
+        route_handle.join().expect("route thread exits cleanly");
+        assert!(
+            !session_state
+                .read()
+                .unwrap()
+                .client_ids()
+                .contains(&client_id),
+            "ephemeral ConnStatus probe must release its client_id from SessionState"
+        );
+
+        // Drain the pre-seeded sentinel and confirm ConnStatus queued nothing onto to_server.
+        let (first, _) = server_rx.try_recv().expect("pre-seeded sentinel");
+        assert!(matches!(first, ServerInstruction::UnblockInputThread));
+        assert!(
+            server_rx.try_recv().is_err(),
+            "ConnStatus must not queue ConnStatus or RemoveClient onto start_server"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conn_status_does_not_reply_connected_during_extended_shutdown_teardown() {
+        use crate::os_input_output::{ServerOsApi, get_server_os_input};
+        use interprocess::local_socket::{GenericFilePath, ListenerOptions, prelude::*};
+        use zellij_utils::ipc::{IpcReceiverWithContext, IpcSenderWithContext};
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let socket = dir.path().join("conn-status-shutdown.sock");
+        let listener = ListenerOptions::new()
+            .name(socket.as_path().to_fs_name::<GenericFilePath>().unwrap())
+            .create_sync()
+            .expect("bind socket");
+
+        let session_data: Arc<RwLock<Option<SessionMetaData>>> = Arc::new(RwLock::new(None));
+        let session_state = Arc::new(RwLock::new(SessionState::new()));
+
+        let (teardown_started_tx, teardown_started_rx) = std::sync::mpsc::channel();
+        let (release_teardown_tx, release_teardown_rx) = std::sync::mpsc::channel();
+        let shutdown_state = session_state.clone();
+        let shutdown_data = session_data.clone();
+        let shutdown_handle = thread::spawn(move || {
+            crate::finish_server_shutdown(&shutdown_state, &shutdown_data, move || {
+                teardown_started_tx.send(()).expect("signal teardown start");
+                let _ = release_teardown_rx.recv();
+            });
+        });
+
+        teardown_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown teardown must enter cleanup phase");
+        assert!(
+            session_state.read().unwrap().is_shutting_down(),
+            "shutting_down flag must already be set before teardown cleanup runs"
+        );
+
+        let client_stream =
+            zellij_utils::consts::ipc_connect_timeout(&socket, Duration::from_secs(1))
+                .expect("connect client");
+        client_stream
+            .set_recv_timeout(Some(Duration::from_millis(500)))
+            .expect("set recv timeout");
+        client_stream
+            .set_send_timeout(Some(Duration::from_millis(500)))
+            .expect("set send timeout");
+        let server_stream = listener
+            .incoming()
+            .next()
+            .expect("accept incoming")
+            .expect("server stream");
+
+        let mut os_input: Box<dyn ServerOsApi> =
+            Box::new(get_server_os_input().expect("server os input"));
+        let client_id = session_state.write().unwrap().new_client();
+        let receiver = os_input
+            .new_client(client_id, server_stream)
+            .expect("register probe client");
+
+        let (server_tx, _server_rx) = channels::bounded(1);
+        let to_server = SenderWithContext::new(server_tx);
+
+        let route_state = session_state.clone();
+        let route_data = session_data.clone();
+        let route_handle = thread::spawn(move || {
+            route_thread_main(
+                route_data,
+                route_state,
+                os_input,
+                to_server,
+                receiver,
+                client_id,
+            )
+            .expect("route thread rejects ConnStatus cleanly during shutdown");
+        });
+
+        let mut client_sender: IpcSenderWithContext<ClientToServerMsg> =
+            IpcSenderWithContext::new(client_stream);
+        client_sender
+            .send_client_msg(ClientToServerMsg::ConnStatus)
+            .expect("send ConnStatus");
+        let mut client_receiver: IpcReceiverWithContext<ServerToClientMsg> =
+            client_sender.get_receiver();
+        let reply = client_receiver.recv_server_msg();
+        assert!(
+            !matches!(reply, Some((ServerToClientMsg::Connected, _))),
+            "ConnStatus must not reply Connected while shutdown teardown is in progress, got {reply:?}"
+        );
+        assert!(
+            matches!(
+                reply,
+                None | Some((
+                    ServerToClientMsg::Exit {
+                        exit_reason: ExitReason::Disconnect,
+                    },
+                    _
+                ))
+            ),
+            "ConnStatus probe during shutdown teardown must disconnect without replying Connected, got {reply:?}"
+        );
+
+        route_handle.join().expect("route thread exits cleanly");
+        assert!(
+            !session_state
+                .read()
+                .unwrap()
+                .client_ids()
+                .contains(&client_id),
+            "rejected ConnStatus probe during shutdown must release its client_id"
+        );
+
+        let _ = release_teardown_tx.send(());
+        shutdown_handle.join().expect("shutdown finishes cleanly");
     }
 }

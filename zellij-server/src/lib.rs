@@ -632,6 +632,7 @@ macro_rules! send_to_client {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SessionState {
+    shutting_down: bool,
     clients: HashMap<ClientId, Option<(Size, bool)>>, // bool -> is_web_client
     pipes: HashMap<String, ClientId>,                 // String => pipe_id
     watchers: HashMap<ClientId, bool>, // watcher clients (read-only observers) bool -> is_web_client
@@ -648,12 +649,19 @@ pub(crate) struct SessionState {
 impl SessionState {
     pub fn new() -> Self {
         SessionState {
+            shutting_down: false,
             clients: HashMap::new(),
             pipes: HashMap::new(),
             watchers: HashMap::new(),
             last_active_client: None,
             forwards_in_flight: HashMap::new(),
         }
+    }
+    pub fn mark_shutting_down(&mut self) {
+        self.shutting_down = true;
+    }
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down
     }
     pub fn new_client(&mut self) -> ClientId {
         let all_ids: HashSet<ClientId> = self
@@ -796,6 +804,34 @@ fn unblock_server_signals() {
     }
 }
 
+#[cfg(unix)]
+fn should_backoff_after_poll(
+    rc: libc::c_int,
+    revents: libc::c_short,
+    last_err_kind: std::io::ErrorKind,
+) -> bool {
+    (rc < 0 && last_err_kind != std::io::ErrorKind::Interrupted)
+        || (rc > 0 && (revents & libc::POLLIN) == 0)
+}
+
+#[cfg(unix)]
+fn wait_for_listener_activity(listener: &interprocess::local_socket::Listener, timeout: Duration) {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let interprocess::local_socket::Listener::UdSocket(uds) = listener;
+    let mut pollfd = libc::pollfd {
+        fd: uds.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: pollfd points to one valid poll descriptor for the duration of the call.
+    let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+    if should_backoff_after_poll(rc, pollfd.revents, std::io::Error::last_os_error().kind()) {
+        thread::sleep(timeout);
+    }
+}
+
 pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
     info!("Starting vc-frame server!");
 
@@ -896,6 +932,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                 listener
                     .set_nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept)
                     .expect("failed to make session listener recoverable");
+                #[cfg(unix)]
                 let mut listener = listener;
 
                 // On Windows, named pipes are half-duplex, so we need a separate
@@ -908,20 +945,33 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                 // off instead of spinning and flooding the log.
                 let mut consecutive_connection_errors: u64 = 0;
                 loop {
+                    if session_state
+                        .read()
+                        .is_ok_and(|state| state.is_shutting_down())
+                    {
+                        break;
+                    }
                     let stream = listener.accept();
                     #[cfg(unix)]
                     if stream
                         .as_ref()
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
                     {
-                        let recovery = socket_lease
-                            .lock()
-                            .map_err(|_| "session socket lease lock poisoned".to_string())
-                            .and_then(|mut lease| {
+                        let recovery = match socket_lease.lock() {
+                            Ok(mut lease) => {
+                                // Shutdown may have removed the socket while we waited.
+                                if session_state
+                                    .read()
+                                    .is_ok_and(|state| state.is_shutting_down())
+                                {
+                                    break;
+                                }
                                 lease
                                     .ensure_discoverable()
                                     .map_err(|error| error.to_string())
-                            });
+                            },
+                            Err(_) => Err("session socket lease lock poisoned".to_string()),
+                        };
                         match recovery {
                             Ok(Some(rebound_listener)) => {
                                 rebound_listener
@@ -933,6 +983,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                                 log::warn!(
                                     "session discovery pathname disappeared; rebound owned endpoint"
                                 );
+                                continue;
                             },
                             Ok(None) => {},
                             Err(error) => {
@@ -947,7 +998,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
                                     consecutive_connection_errors.saturating_add(1);
                             },
                         }
-                        thread::sleep(std::time::Duration::from_millis(100));
+                        wait_for_listener_activity(&listener, Duration::from_millis(100));
                         continue;
                     }
                     match stream {
@@ -2062,11 +2113,7 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
         }
     }
 
-    // Release the metadata lock before Drop joins subsystem threads. Holding
-    // the write guard across teardown can deadlock any late route that needs
-    // session metadata while the server is already committed to exiting.
-    let cached_session = session_data.write().unwrap().take();
-    drop(cached_session);
+    finish_server_shutdown(&session_state, &session_data, || {});
 
     #[cfg(unix)]
     match socket_lease.lock() {
@@ -2079,6 +2126,20 @@ pub fn start_server(mut os_input: Box<dyn ServerOsApi>, socket_path: PathBuf) {
     }
     #[cfg(windows)]
     drop(std::fs::remove_file(&current_socket_path));
+}
+
+pub(crate) fn finish_server_shutdown(
+    session_state: &Arc<RwLock<SessionState>>,
+    session_data: &Arc<RwLock<Option<SessionMetaData>>>,
+    on_teardown: impl FnOnce(),
+) {
+    if let Ok(mut state) = session_state.write() {
+        state.mark_shutting_down();
+    }
+    // Release the metadata lock before Drop joins subsystem threads.
+    let cached_session = session_data.write().unwrap().take();
+    drop(cached_session);
+    on_teardown();
 }
 
 /// Parse an explicit idle-exit opt-in from `VC_FRAME_SERVER_IDLE_EXIT_SECS`.
@@ -2959,5 +3020,86 @@ mod session_state_tests {
             after.contains(Signal::SIGUSR2),
             "unrelated blocked signals must remain untouched"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_listener_activity_wakes_immediately_on_incoming_connection() {
+        use interprocess::local_socket::{ListenerNonblockingMode, prelude::*};
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let socket = dir.path().join("poll-wake.sock");
+        let listener = zellij_utils::consts::ipc_bind(&socket).expect("bind listener");
+        listener
+            .set_nonblocking(ListenerNonblockingMode::Accept)
+            .expect("nonblocking accept");
+
+        let connect_socket = socket.clone();
+        let connector = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            let _stream =
+                zellij_utils::consts::ipc_connect_timeout(&connect_socket, Duration::from_secs(1))
+                    .expect("connect to listener");
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let started = Instant::now();
+        wait_for_listener_activity(&listener, Duration::from_secs(2));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "listener poll must wake immediately on client connect instead of sleeping (waited {elapsed:?})"
+        );
+        assert!(
+            listener.accept().is_ok(),
+            "woken listener must immediately accept the pending connection"
+        );
+        connector.join().expect("connector thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn should_backoff_after_poll_sleeps_on_error_revents_and_wakes_on_pollin() {
+        assert!(!should_backoff_after_poll(
+            1,
+            libc::POLLIN,
+            std::io::ErrorKind::Other
+        ));
+        assert!(!should_backoff_after_poll(
+            1,
+            libc::POLLIN | libc::POLLHUP,
+            std::io::ErrorKind::Other
+        ));
+        assert!(!should_backoff_after_poll(0, 0, std::io::ErrorKind::Other));
+        assert!(!should_backoff_after_poll(
+            -1,
+            0,
+            std::io::ErrorKind::Interrupted
+        ));
+        assert!(should_backoff_after_poll(
+            1,
+            libc::POLLERR,
+            std::io::ErrorKind::Other
+        ));
+        assert!(should_backoff_after_poll(
+            1,
+            libc::POLLHUP,
+            std::io::ErrorKind::Other
+        ));
+        assert!(should_backoff_after_poll(
+            1,
+            libc::POLLNVAL,
+            std::io::ErrorKind::Other
+        ));
+        assert!(should_backoff_after_poll(-1, 0, std::io::ErrorKind::Other));
+    }
+
+    #[test]
+    fn session_state_tracks_shutting_down_transition() {
+        let mut state = SessionState::new();
+        assert!(!state.is_shutting_down());
+        state.mark_shutting_down();
+        assert!(state.is_shutting_down());
     }
 }
