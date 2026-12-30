@@ -51,10 +51,17 @@ pub fn konfigurator_intro() -> &'static str {
 User preference configurator
 
 These five settings change the session you are about to use:
-theme, mouse mode, pane frames, copy on select, and simplified UI.
-Grayscale is the product default. Named color themes are opt-in.
-A theme already stored in this file is kept; it is not rewritten
-to grayscale unless you choose grayscale here.
+  1. Theme          — grayscale is the product default; named color themes are opt-in.
+                      A theme already stored in this file is kept unless you choose grayscale here.
+  2. Mouse mode     — RECOMMENDED ON (true). Enables clicking the Sessions rail, tabs,
+                      Quick cmd / Voc buttons, pane focus, and wheel scrolling inside panes
+                      (hold Shift to temporarily bypass capture for raw terminal selection).
+                      Turning this off disables clickable chrome and causes alt-screen
+                      terminals (such as vc-terminal / Alacritty) to turn wheel scroll into
+                      Up/Down arrow keys.
+  3. Pane frames    — draw borders and titles around panes.
+  4. Copy on select — automatically copy mouse selections to the clipboard.
+  5. Simplified UI  — flat chrome tiles compatible with all monospace fonts.
 "
 }
 

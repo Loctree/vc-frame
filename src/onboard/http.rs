@@ -496,16 +496,18 @@ fn form_html(prefs: &UserPrefs, path: &str) -> String {
 <title>vc-frame onboard</title>
 <style>
   :root {{ color-scheme: light; }}
-  body {{ margin: 0; background: #d9d3cd; color: #1f1c19; font: 16px/1.45 ui-sans-serif, system-ui, sans-serif; }}
-  main {{ max-width: 42rem; margin: 2rem auto; padding: 0 1.25rem 3rem; }}
+  body {{ margin: 0; background: #ffffff; color: #050505; font: 16px/1.45 ui-sans-serif, system-ui, sans-serif; }}
+  main {{ max-width: 44rem; margin: 2rem auto; padding: 0 1.25rem 3rem; }}
   h1, h2 {{ font-weight: 600; letter-spacing: -0.02em; }}
   h1 {{ font-size: 1.4rem; }}
   h2 {{ font-size: 1.05rem; margin-top: 1.75rem; }}
-  pre, .panel {{ white-space: pre-wrap; background: #efeae4; padding: 1rem 1.1rem; border-radius: 6px; }}
-  label {{ display: block; margin: 0.55rem 0; }}
-  button {{ font: inherit; padding: 0.45rem 0.9rem; margin-right: 0.6rem; border: 1px solid #1f1c19; background: #1f1c19; color: #efeae4; border-radius: 4px; }}
-  button.secondary {{ background: transparent; color: #1f1c19; }}
-  .hint {{ color: #5c564f; font-size: 0.92rem; }}
+  pre, .panel {{ white-space: pre-wrap; background: #f6f6f6; border: 1px solid #d4d4d4; padding: 1rem 1.1rem; border-radius: 0; }}
+  label {{ display: block; margin: 0.85rem 0 0.2rem; font-weight: 500; }}
+  .field-help {{ margin: 0 0 0.65rem; color: #525252; font-size: 0.9rem; }}
+  .field-warn {{ margin: 0 0 0.65rem; color: #b91c1c; border-left: 3px solid #ff0000; padding-left: 0.65rem; font-size: 0.9rem; }}
+  button {{ font: inherit; padding: 0.45rem 0.9rem; margin-right: 0.6rem; border: 1px solid #050505; background: #050505; color: #ffffff; border-radius: 0; cursor: pointer; }}
+  button.secondary {{ background: transparent; color: #050505; }}
+  .hint {{ color: #525252; font-size: 0.92rem; }}
 </style>
 </head>
 <body>
@@ -530,10 +532,15 @@ fn form_html(prefs: &UserPrefs, path: &str) -> String {
 {theme_options}
 </datalist>
 </label>
-<label>Mouse mode <select name="mouse_mode">{mouse}</select></label>
+<p class="field-help">Grayscale is the built-in default; named themes are opt-in color.</p>
+<label>Mouse mode (recommended: On) <select name="mouse_mode">{mouse}</select></label>
+<p class="field-warn">Required for clickable Sessions rail, tabs, Quick cmd / Voc buttons, and pane wheel scrolling (hold Shift to bypass). Turning this Off disables clickable chrome and turns wheel scroll into Up/Down arrow keys in alt-screen terminals.</p>
 <label>Pane frames <select name="pane_frames">{frames}</select></label>
+<p class="field-help">Draw borders and titles around panes.</p>
 <label>Copy on select <select name="copy_on_select">{copy}</select></label>
+<p class="field-help">Automatically copy mouse selections to the system clipboard.</p>
 <label>Simplified UI <select name="simplified_ui">{simple}</select></label>
+<p class="field-help">Flat chrome tiles without Powerline arrow glyphs (works with every monospace font).</p>
 <section>
 <h2>4. Quick start</h2>
 <pre>{quick}</pre>
@@ -586,7 +593,7 @@ fn theme_options_html(current: &str) -> String {
 fn finish_html(path: &str) -> String {
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>vc-frame onboard</title></head>\
-         <body style=\"font:16px/1.45 ui-sans-serif,system-ui;background:#d9d3cd;color:#1f1c19;padding:2rem;\">\
+         <body style=\"font:16px/1.45 ui-sans-serif,system-ui;background:#ffffff;color:#050505;padding:2rem;\">\
          <h1>Preferences saved</h1>\
          <p>Wrote <code>{path}</code>. This process will now exit.</p>\
          <p>The next <code>vc-frame</code> start in this config directory opens the workspace with these preferences. CLI flags still win.</p>\
@@ -598,7 +605,7 @@ fn finish_html(path: &str) -> String {
 fn error_html(error: &str) -> String {
     format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>vc-frame onboard</title></head>\
-         <body style=\"font:16px/1.45 ui-sans-serif,system-ui;background:#d9d3cd;color:#1f1c19;padding:2rem;\">\
+         <body style=\"font:16px/1.45 ui-sans-serif,system-ui;background:#ffffff;color:#050505;padding:2rem;\">\
          <h1>Could not write preferences</h1>\
          <p>The existing file was left unchanged.</p>\
          <pre>{error}</pre>\
@@ -610,7 +617,7 @@ fn error_html(error: &str) -> String {
 
 fn cancel_html() -> String {
     "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>vc-frame onboard</title></head>\
-     <body style=\"font:16px/1.45 ui-sans-serif,system-ui;background:#d9d3cd;color:#1f1c19;padding:2rem;\">\
+     <body style=\"font:16px/1.45 ui-sans-serif,system-ui;background:#ffffff;color:#050505;padding:2rem;\">\
      <h1>Cancelled</h1>\
      <p>Nothing was written. This process will now exit.</p>\
      </body></html>"
