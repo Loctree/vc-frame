@@ -57,6 +57,12 @@ enum Job {
     Shutdown, // Signal to exit the worker loop
 }
 
+/// Retain the closure until the caller has disarmed its publication guard.
+pub struct RejectedPluginJob {
+    pub error: String,
+    _job: Job,
+}
+
 struct InFlightGuard {
     jobs_in_flight: Arc<AtomicUsize>,
 }
@@ -296,36 +302,93 @@ impl PinnedExecutor {
         self.try_execute_for_plugin_job(plugin_id, Box::new(f), None)
     }
 
+    pub fn try_execute_for_plugin_or_return<F>(
+        &self,
+        plugin_id: u32,
+        f: F,
+    ) -> std::result::Result<(), RejectedPluginJob>
+    where
+        F: FnOnce(
+                ThreadSenders,
+                Arc<Mutex<PluginMap>>,
+                Arc<Mutex<Vec<ClientId>>>,
+                PluginCache,
+                Engine,
+            ) + Send
+            + 'static,
+    {
+        self.try_execute_for_plugin_job_or_return(plugin_id, Box::new(f), None)
+    }
+
+    pub fn try_execute_plugin_load_or_return<F>(
+        &self,
+        plugin_id: u32,
+        f: F,
+    ) -> std::result::Result<(), RejectedPluginJob>
+    where
+        F: FnOnce(
+                ThreadSenders,
+                Arc<Mutex<PluginMap>>,
+                Arc<Mutex<Vec<ClientId>>>,
+                PluginCache,
+                Engine,
+            ) + Send
+            + 'static,
+    {
+        self.register_plugin(plugin_id);
+        if let Err(rejected) =
+            self.try_execute_for_plugin_job_or_return(plugin_id, Box::new(f), None)
+        {
+            self.unregister_plugin(plugin_id);
+            return Err(rejected);
+        }
+        Ok(())
+    }
+
     fn try_execute_for_plugin_job(
         &self,
         plugin_id: u32,
         work: WorkFn,
         on_panic: Option<PanicFn>,
     ) -> std::result::Result<(), String> {
+        self.try_execute_for_plugin_job_or_return(plugin_id, work, on_panic)
+            .map_err(|rejected| rejected.error)
+    }
+
+    fn try_execute_for_plugin_job_or_return(
+        &self,
+        plugin_id: u32,
+        work: WorkFn,
+        on_panic: Option<PanicFn>,
+    ) -> std::result::Result<(), RejectedPluginJob> {
+        let job = Job::Work { work, on_panic };
         let thread_idx = {
             let assignments = self.plugin_assignments.lock().unwrap();
             assignments.get(&plugin_id).copied()
         };
         let Some(thread_idx) = thread_idx else {
-            return Err(format!(
-                "failed to find executor assignment for plugin {plugin_id}"
-            ));
+            return Err(RejectedPluginJob {
+                error: format!("failed to find executor assignment for plugin {plugin_id}"),
+                _job: job,
+            });
         };
 
         // Get thread and mark as busy
         let threads = self.execution_threads.lock().unwrap();
         let thread = threads.get(thread_idx).and_then(Option::as_ref);
         let Some(thread) = thread else {
-            return Err(format!(
-                "failed to find executor thread {thread_idx} for plugin {plugin_id}"
-            ));
+            return Err(RejectedPluginJob {
+                error: format!(
+                    "failed to find executor thread {thread_idx} for plugin {plugin_id}"
+                ),
+                _job: job,
+            });
         };
 
         // Increment busy counter BEFORE sending work
         thread.jobs_in_flight.fetch_add(1, Ordering::SeqCst);
 
         // Send work
-        let job = Job::Work { work, on_panic };
         #[cfg(test)]
         if self
             .rejected_test_enqueues
@@ -334,17 +397,21 @@ impl PinnedExecutor {
             .remove(&plugin_id)
         {
             thread.jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
-            drop(job);
-            return Err(format!(
-                "plugin executor rejected injected test work for plugin {plugin_id}"
-            ));
+            return Err(RejectedPluginJob {
+                error: format!(
+                    "plugin executor rejected injected test work for plugin {plugin_id}"
+                ),
+                _job: job,
+            });
         }
         if let Err(send_error) = thread.sender.send(job) {
             thread.jobs_in_flight.fetch_sub(1, Ordering::SeqCst);
-            drop(send_error.0);
-            return Err(format!(
-                "plugin executor thread {thread_idx} rejected work for plugin {plugin_id}"
-            ));
+            return Err(RejectedPluginJob {
+                error: format!(
+                    "plugin executor thread {thread_idx} rejected work for plugin {plugin_id}"
+                ),
+                _job: send_error.0,
+            });
         }
         Ok(())
     }
