@@ -852,6 +852,16 @@ struct DeferredPermissionRequestResult {
     from_auto_grant: bool,
 }
 
+fn has_blocking_explicit_deferred_decision(
+    entries: &[DeferredPermissionRequestResult],
+    client_id: Option<ClientId>,
+) -> bool {
+    entries.iter().any(|entry| {
+        !entry.from_auto_grant
+            && (client_id.is_none() || entry.client_id == client_id || entry.client_id.is_none())
+    })
+}
+
 /// Balance each non-layout publication mark even if the download is cancelled,
 /// the executor drops the job, or loading unwinds.
 #[must_use]
@@ -4859,13 +4869,12 @@ impl WasmBridge {
                 .or_default();
             if from_auto_grant {
                 // A cache hit can predate a user decision already waiting for publication.
-                if deferred.iter().any(|entry| {
-                    !entry.from_auto_grant
-                        && (entry.client_id == client_id || entry.client_id.is_none())
-                }) {
+                if has_blocking_explicit_deferred_decision(deferred, client_id) {
                     return Ok(());
                 }
-                deferred.retain(|entry| !entry.from_auto_grant || entry.client_id != client_id);
+                deferred.retain(|entry| {
+                    !entry.from_auto_grant || (client_id.is_some() && entry.client_id != client_id)
+                });
             } else {
                 deferred.retain(|entry| client_id.is_some() && entry.client_id != client_id);
             }
@@ -4887,11 +4896,19 @@ impl WasmBridge {
             return Ok(());
         }
 
-        // A live post-publication answer supersedes any older deferred entry
-        // for the same target so the trailing apply_cached_events(true) cannot
-        // replay a stale pre-publication decision over this fresher result.
+        // Publication can finish before cached events drain. A racing auto-grant
+        // must leave an overlapping user decision queued for that drain.
         if let Some(entries) = self.deferred_permission_results.get_mut(&plugin_id) {
-            entries.retain(|entry| client_id.is_some() && entry.client_id != client_id);
+            if from_auto_grant {
+                if has_blocking_explicit_deferred_decision(entries, client_id) {
+                    return Ok(());
+                }
+                entries.retain(|entry| {
+                    !entry.from_auto_grant || (client_id.is_some() && entry.client_id != client_id)
+                });
+            } else {
+                entries.retain(|entry| client_id.is_some() && entry.client_id != client_id);
+            }
             if entries.is_empty() {
                 self.deferred_permission_results.remove(&plugin_id);
             }
@@ -10206,6 +10223,153 @@ mod layout_plugin_transaction_tests {
             bridge.permission_result_dispatches,
             vec![(authority, 7, PermissionStatus::Denied)],
             "a stale racing auto-grant must not supersede an explicit user Deny"
+        );
+    }
+
+    /// Follow-up contract (Adrian's PR #47 note): if a plugin is already published
+    /// (`!awaiting_publication && running_plugin.is_some()`) while an explicit user
+    /// decision (`!from_auto_grant`) is still waiting in `deferred_permission_results`
+    /// to be drained by `apply_cached_events`, a stale racing
+    /// `AutoGrantPermissionRequestResult` must NOT strip that deferred entry or apply
+    /// `Granted` over it — for matching client, broadcast explicit, or broadcast
+    /// auto-grant targets.
+    #[test]
+    fn post_publication_auto_grant_never_clobbers_deferred_explicit_user_decision() {
+        let dirs = tempfile::tempdir().unwrap();
+        let cache_path = dirs.path().join("post-pub-auto-grant-guard.kdl");
+        let (mut bridge, _transaction_id, plugin_rx, _screen_rx, authority) =
+            published_plugin_without_initial_keybinds(&dirs, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        while plugin_rx.try_recv().is_ok() {}
+
+        let required_perms = vec![PermissionType::RunCommands];
+
+        // 1. Record an explicit user Deny while reload is awaiting publication.
+        bridge.cache_plugin_events(authority);
+        bridge.mark_plugin_awaiting_publication(authority);
+        let run_plugin = bridge.run_plugin_of_plugin_id(authority).unwrap();
+        bridge
+            .loading_plugins
+            .insert((authority, run_plugin.clone()));
+
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                required_perms.clone(),
+                PermissionStatus::Denied,
+                Some(cache_path.clone()),
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+
+        // 2. Publication finishes (no longer awaiting publication or loading),
+        //    BEFORE `apply_cached_events` has drained `deferred_permission_results`.
+        bridge.plugin_ids_awaiting_publication.remove(&authority);
+        bridge.loading_plugins.remove(&(authority, run_plugin));
+        {
+            let map = bridge.plugin_map.lock().unwrap();
+            map.get_running_plugin(authority, Some(7))
+                .unwrap()
+                .lock()
+                .unwrap()
+                .store
+                .data_mut()
+                .set_permissions(HashSet::new());
+        }
+        bridge.permission_result_dispatches.clear();
+
+        // 3. Stale auto-grants race into the live post-publication branch (both
+        //    targeted `Some(7)` and broadcast `None`). Neither may strip the
+        //    deferred explicit Deny or grant permissions to the running plugin.
+        for racing_client in [Some(7), None] {
+            bridge
+                .handle_auto_granted_permission_request_result(
+                    authority,
+                    racing_client,
+                    required_perms.clone(),
+                    Some(cache_path.clone()),
+                    shutdown_tx.clone(),
+                )
+                .unwrap();
+
+            assert!(
+                bridge.permission_result_dispatches.is_empty(),
+                "racing post-publication auto-grant ({racing_client:?}) must not dispatch Granted over deferred explicit Deny"
+            );
+            let live_perms = bridge
+                .plugin_map
+                .lock()
+                .unwrap()
+                .get_running_plugin(authority, Some(7))
+                .unwrap()
+                .lock()
+                .unwrap()
+                .store
+                .data()
+                .permissions
+                .lock()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                live_perms,
+                Some(HashSet::new()),
+                "racing post-publication auto-grant ({racing_client:?}) must not grant permissions on running plugin"
+            );
+            assert!(
+                bridge
+                    .deferred_permission_results
+                    .get(&authority)
+                    .is_some_and(|entries| entries.iter().any(|e| !e.from_auto_grant
+                        && e.client_id == Some(7)
+                        && e.status == PermissionStatus::Denied)),
+                "deferred explicit user Deny must remain intact until apply_cached_events drains it"
+            );
+        }
+
+        // 4. Subsequent `apply_cached_events` drains and dispatches the explicit Deny.
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx.clone())
+            .unwrap();
+        assert_eq!(
+            bridge.permission_result_dispatches,
+            vec![(authority, 7, PermissionStatus::Denied)],
+            "apply_cached_events must still deliver the explicit user Deny"
+        );
+
+        // 5. Broadcast explicit Deny (`client_id: None`) deferred in post-publication
+        //    window also blocks a targeted racing auto-grant (`Some(7)`).
+        bridge.permission_result_dispatches.clear();
+        bridge.deferred_permission_results.insert(
+            authority,
+            vec![DeferredPermissionRequestResult {
+                client_id: None,
+                permissions: required_perms.clone(),
+                status: PermissionStatus::Denied,
+                cache_path: Some(cache_path.clone()),
+                skip_cache_write: true,
+                from_auto_grant: false,
+            }],
+        );
+        bridge
+            .handle_auto_granted_permission_request_result(
+                authority,
+                Some(7),
+                required_perms,
+                Some(cache_path),
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+        assert!(
+            bridge.permission_result_dispatches.is_empty(),
+            "targeted post-publication auto-grant must not override deferred broadcast explicit Deny"
+        );
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx)
+            .unwrap();
+        assert_eq!(
+            bridge.permission_result_dispatches,
+            vec![(authority, 7, PermissionStatus::Denied)]
         );
     }
 
