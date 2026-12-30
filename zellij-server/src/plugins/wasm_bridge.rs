@@ -847,7 +847,9 @@ struct DeferredPermissionRequestResult {
     permissions: Vec<PermissionType>,
     status: PermissionStatus,
     cache_path: Option<PathBuf>,
-    persisted_to_cache: bool,
+    // Auto-grants and decisions already persisted on defer only update the running instance.
+    skip_cache_write: bool,
+    from_auto_grant: bool,
 }
 
 /// Balance each non-layout publication mark even if the download is cancelled,
@@ -2549,7 +2551,21 @@ impl WasmBridge {
                         },
                     );
                     if let Err(rejected) = result {
+                        let error = rejected.error.clone();
                         self.rollback_rejected_load(plugin_id, &disarmed, rejected);
+                        if !self
+                            .plugin_ids_awaiting_publication
+                            .contains_key(&plugin_id)
+                        {
+                            let mut loading_indication = LoadingIndication::new(plugin_name);
+                            handle_plugin_loading_failure(
+                                &self.senders,
+                                plugin_id,
+                                &mut loading_indication,
+                                error,
+                                Some(client_id),
+                            );
+                        }
                     }
                 }
 
@@ -2667,7 +2683,8 @@ impl WasmBridge {
         self.cached_resizes_for_pending_plugins
             .insert(plugin_id, size);
 
-        let mut loading_indication = LoadingIndication::new(run_plugin.location.to_string());
+        let plugin_location = run_plugin.location.to_string();
+        let mut loading_indication = LoadingIndication::new(plugin_location.clone());
         self.start_plugin_loading_indication(&[plugin_id], &loading_indication);
         self.loading_plugins.insert((plugin_id, run_plugin));
 
@@ -2723,7 +2740,21 @@ impl WasmBridge {
             },
         );
         if let Err(rejected) = result {
+            let error = rejected.error.clone();
             self.rollback_rejected_load(plugin_id, &disarmed, rejected);
+            if !self
+                .plugin_ids_awaiting_publication
+                .contains_key(&plugin_id)
+            {
+                let mut loading_indication = LoadingIndication::new(plugin_location);
+                handle_plugin_loading_failure(
+                    &self.senders,
+                    plugin_id,
+                    &mut loading_indication,
+                    error,
+                    Some(first_client_id),
+                );
+            }
         }
         Ok(())
     }
@@ -4021,7 +4052,8 @@ impl WasmBridge {
         self.cached_resizes_for_pending_plugins
             .entry(plugin_id)
             .or_insert((rows, columns));
-        let loading_indication = LoadingIndication::new(run_plugin.location.to_string());
+        let plugin_location = run_plugin.location.to_string();
+        let loading_indication = LoadingIndication::new(plugin_location.clone());
         self.start_plugin_loading_indication(&[plugin_id], &loading_indication);
         self.loading_plugins.insert((plugin_id, run_plugin));
         let plugin_executor = self.plugin_executor.clone();
@@ -4082,12 +4114,29 @@ impl WasmBridge {
                         log::error!(
                             "Failed to load plugin {plugin_id} for client {client_id}: {e}"
                         );
+                        let _ = senders.send_to_background_jobs(
+                            BackgroundJob::StopPluginLoadingAnimation(plugin_id),
+                        );
                     },
                 }
             },
         );
         if let Err(rejected) = result {
+            let error = rejected.error.clone();
             self.rollback_rejected_awaiting_publication(plugin_id, &disarmed, rejected);
+            if !self
+                .plugin_ids_awaiting_publication
+                .contains_key(&plugin_id)
+            {
+                let mut loading_indication = LoadingIndication::new(plugin_location);
+                handle_plugin_loading_failure(
+                    &self.senders,
+                    plugin_id,
+                    &mut loading_indication,
+                    error,
+                    Some(client_id),
+                );
+            }
         }
     }
 
@@ -4658,20 +4707,21 @@ impl WasmBridge {
         plugin_id: PluginId,
         client_id: Option<ClientId>,
     ) -> Option<String> {
-        let running_plugin = self
-            .plugin_map
-            .lock()
-            .unwrap()
-            .get_running_plugin(plugin_id, client_id);
-        if let Some(plugin) = running_plugin {
-            let plugin = plugin.lock().unwrap();
-            return Some(plugin.store.data().plugin.location.to_string());
-        }
+        // During reload the running instance can still belong to the previous generation.
         self.run_plugin_of_loading_plugin_id(plugin_id)
             .map(|run| run.location.to_string())
             .or_else(|| {
                 self.reserved_run_plugin(plugin_id)
                     .map(|run| run.location.to_string())
+            })
+            .or_else(|| {
+                let running_plugin = self
+                    .plugin_map
+                    .lock()
+                    .unwrap()
+                    .get_running_plugin(plugin_id, client_id)?;
+                let plugin = running_plugin.lock().unwrap();
+                Some(plugin.store.data().plugin.location.to_string())
             })
     }
 
@@ -4726,10 +4776,6 @@ impl WasmBridge {
         Ok(())
     }
 
-    /// Actor handler for `PermissionRequestResult`. Auto-grants (and cached
-    /// grants) sent during `load()` can race ahead of publication into
-    /// `plugin_map`; flushing cached events there would wipe deferred
-    /// subscription effects and `loading_plugins` before publication.
     pub fn handle_permission_request_result(
         &mut self,
         plugin_id: PluginId,
@@ -4738,6 +4784,46 @@ impl WasmBridge {
         status: PermissionStatus,
         cache_path: Option<PathBuf>,
         shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        self.handle_permission_request_result_with_origin(
+            (plugin_id, client_id),
+            permissions,
+            status,
+            cache_path,
+            shutdown_sender,
+            false,
+        )
+    }
+
+    pub fn handle_auto_granted_permission_request_result(
+        &mut self,
+        plugin_id: PluginId,
+        client_id: Option<ClientId>,
+        permissions: Vec<PermissionType>,
+        cache_path: Option<PathBuf>,
+        shutdown_sender: Sender<()>,
+    ) -> Result<()> {
+        self.handle_permission_request_result_with_origin(
+            (plugin_id, client_id),
+            permissions,
+            PermissionStatus::Granted,
+            cache_path,
+            shutdown_sender,
+            true,
+        )
+    }
+
+    /// Results sent during `load()` can race ahead of publication into
+    /// `plugin_map`; flushing cached events there would wipe deferred
+    /// subscription effects and `loading_plugins` before publication.
+    fn handle_permission_request_result_with_origin(
+        &mut self,
+        (plugin_id, client_id): (PluginId, Option<ClientId>),
+        permissions: Vec<PermissionType>,
+        status: PermissionStatus,
+        cache_path: Option<PathBuf>,
+        shutdown_sender: Sender<()>,
+        from_auto_grant: bool,
     ) -> Result<()> {
         let awaiting_publication = self
             .plugin_ids_awaiting_publication
@@ -4752,25 +4838,37 @@ impl WasmBridge {
         self.plugin_ids_waiting_for_permission_request
             .remove(&plugin_id);
         if awaiting_publication || (pending_load && running_plugin_missing) {
-            // The incoming generation can consult the cache before it publishes.
-            let persisted_to_cache = match self.persist_plugin_permission_cache(
-                plugin_id,
-                client_id,
-                &permissions,
-                status,
-                cache_path.clone(),
-            ) {
-                Ok(persisted) => persisted,
-                Err(e) => {
-                    log::error!("{e}");
-                    false
-                },
-            };
+            // Only explicit decisions may change what the incoming generation reads.
+            let skip_cache_write = from_auto_grant
+                || match self.persist_plugin_permission_cache(
+                    plugin_id,
+                    client_id,
+                    &permissions,
+                    status,
+                    cache_path.clone(),
+                ) {
+                    Ok(persisted) => persisted,
+                    Err(e) => {
+                        log::error!("{e}");
+                        false
+                    },
+                };
             let deferred = self
                 .deferred_permission_results
                 .entry(plugin_id)
                 .or_default();
-            deferred.retain(|entry| client_id.is_some() && entry.client_id != client_id);
+            if from_auto_grant {
+                // A cache hit can predate a user decision already waiting for publication.
+                if deferred.iter().any(|entry| {
+                    !entry.from_auto_grant
+                        && (entry.client_id == client_id || entry.client_id.is_none())
+                }) {
+                    return Ok(());
+                }
+                deferred.retain(|entry| !entry.from_auto_grant || entry.client_id != client_id);
+            } else {
+                deferred.retain(|entry| client_id.is_some() && entry.client_id != client_id);
+            }
             if deferred.len() >= MAX_CACHED_EVENTS_PER_PENDING_PLUGIN {
                 deferred.remove(0);
             }
@@ -4779,7 +4877,8 @@ impl WasmBridge {
                 permissions,
                 status,
                 cache_path,
-                persisted_to_cache,
+                skip_cache_write,
+                from_auto_grant,
             });
             return Ok(());
         }
@@ -4805,7 +4904,8 @@ impl WasmBridge {
                 permissions,
                 status,
                 cache_path,
-                persisted_to_cache: false,
+                skip_cache_write: from_auto_grant,
+                from_auto_grant,
             },
             shutdown_sender.clone(),
         )?;
@@ -4823,9 +4923,10 @@ impl WasmBridge {
             permissions,
             status,
             cache_path,
-            persisted_to_cache,
+            skip_cache_write,
+            ..
         } = entry;
-        let result = if persisted_to_cache {
+        let result = if skip_cache_write {
             self.set_running_plugin_permissions(plugin_id, client_id, permissions, status)
         } else {
             self.cache_plugin_permissions(plugin_id, client_id, permissions, status, cache_path)
@@ -8886,25 +8987,36 @@ mod layout_plugin_transaction_tests {
         zellij_utils::channels::Receiver<(PluginInstruction, zellij_utils::errors::ErrorContext)>;
     type ScreenRx =
         zellij_utils::channels::Receiver<(ScreenInstruction, zellij_utils::errors::ErrorContext)>;
+    type BackgroundJobRx =
+        zellij_utils::channels::Receiver<(BackgroundJob, zellij_utils::errors::ErrorContext)>;
     type SubscriptionMessage = (PluginId, ClientId, HashSet<EventType>);
     type KeybindTarget = (Option<PluginId>, Option<ClientId>);
 
     /// Typed channels that capture what the plugin runtime emits to the plugin
     /// actor and to Screen.
     fn capturing_senders() -> (ThreadSenders, PluginRx, ScreenRx) {
+        let (senders, plugin_rx, screen_rx, _bg_rx) = capturing_senders_with_background_jobs();
+        (senders, plugin_rx, screen_rx)
+    }
+
+    fn capturing_senders_with_background_jobs()
+    -> (ThreadSenders, PluginRx, ScreenRx, BackgroundJobRx) {
         let (server_tx, _server_rx) = zellij_utils::channels::unbounded();
         let (plugin_tx, plugin_rx) = zellij_utils::channels::unbounded();
         let (screen_tx, screen_rx) = zellij_utils::channels::unbounded();
+        let (bg_tx, bg_rx) = zellij_utils::channels::unbounded();
         (
             ThreadSenders {
                 to_server: Some(zellij_utils::channels::SenderWithContext::new(server_tx)),
                 to_plugin: Some(zellij_utils::channels::SenderWithContext::new(plugin_tx)),
                 to_screen: Some(zellij_utils::channels::SenderWithContext::new(screen_tx)),
+                to_background_jobs: Some(zellij_utils::channels::SenderWithContext::new(bg_tx)),
                 should_silently_fail: true,
                 ..Default::default()
             },
             plugin_rx,
             screen_rx,
+            bg_rx,
         )
     }
 
@@ -9621,6 +9733,10 @@ mod layout_plugin_transaction_tests {
                 .any(|(loading_id, _)| *loading_id == authority),
             "rejected reload must not leave stale loading_plugins state"
         );
+        assert!(
+            plugin_rx.try_recv().is_err(),
+            "synchronous reload rejection must not emit a spurious ApplyCachedEvents"
+        );
 
         // 2. Rejected enqueue on second-client start_plugin_instance_for_client rolls back synchronously.
         bridge
@@ -9632,6 +9748,10 @@ mod layout_plugin_transaction_tests {
                 .plugin_ids_awaiting_publication
                 .contains_key(&authority),
             "awaiting publication refcount must roll back synchronously after rejected second-client load"
+        );
+        assert!(
+            plugin_rx.try_recv().is_err(),
+            "synchronous second-client load rejection must not emit a spurious ApplyCachedEvents"
         );
 
         // 3. Accepted executor task that panics still emits ApplyCachedEvents(false) via Drop.
@@ -9879,6 +9999,313 @@ mod layout_plugin_transaction_tests {
         assert!(
             !PermissionCache::from_path_or_default(Some(cache_path))
                 .check_permissions(plugin_location, &required_perms)
+        );
+    }
+
+    /// Follow-up contract #1: `plugin_location_for_permission_cache` resolves
+    /// incoming `loading_plugins` and `reserved_run_plugin` metadata BEFORE
+    /// falling back to locking `plugin_map` / the running plugin.
+    #[test]
+    fn permission_cache_location_prefers_loading_and_reserved_over_running_plugin() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (mut bridge, transaction_id, _plugin_rx, _screen_rx, authority) =
+            published_plugin_without_initial_keybinds(&dirs, &[7]);
+
+        let running_location = bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(authority, Some(7))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .store
+            .data()
+            .plugin
+            .location
+            .to_string();
+
+        // 1. Incoming reload metadata in `loading_plugins` wins over the running instance.
+        let incoming_run = RunPlugin::from_url("file:///tmp/incoming-reload.wasm").unwrap();
+        bridge
+            .loading_plugins
+            .insert((authority, incoming_run.clone()));
+        assert_eq!(
+            bridge.plugin_location_for_permission_cache(authority, Some(7)),
+            Some(incoming_run.location.to_string()),
+            "loading_plugins metadata must take priority over the currently running instance"
+        );
+
+        // 2. Once `loading_plugins` clears, `reserved_run_plugin` wins over `plugin_map`.
+        bridge.loading_plugins.retain(|(id, _)| *id != authority);
+        let reserved_run = RunPlugin::from_url("file:///tmp/reserved-next.wasm").unwrap();
+        bridge
+            .layout_plugin_reservations
+            .get_mut(&transaction_id)
+            .unwrap()
+            .plugins[0]
+            .run_plugin = reserved_run.clone();
+        assert_eq!(
+            bridge.plugin_location_for_permission_cache(authority, Some(7)),
+            Some(reserved_run.location.to_string()),
+            "reserved_run_plugin metadata must take priority over plugin_map fallback"
+        );
+
+        // 3. When neither loading nor reserved metadata exists, fall back to `plugin_map`.
+        bridge.layout_plugin_owners.remove(&authority);
+        bridge.layout_plugin_reservations.remove(&transaction_id);
+        assert_eq!(
+            bridge.plugin_location_for_permission_cache(authority, Some(7)),
+            Some(running_location),
+            "plugin_map must remain the fallback when loading and reserved metadata are absent"
+        );
+    }
+
+    /// Follow-up contract #2: auto-grants emitted by `zellij_exports::request_permission`
+    /// (built-in plugins or hits already present in `PermissionCache`) must emit
+    /// `PluginInstruction::AutoGrantPermissionRequestResult` and NEVER write or
+    /// overwrite `PermissionCache` (neither during deferred reload nor on live apply).
+    #[test]
+    fn auto_granted_permission_request_result_never_overwrites_permission_cache() {
+        let dirs = tempfile::tempdir().unwrap();
+        let cache_path = dirs.path().join("auto-grant-no-rewrite.kdl");
+        let (mut bridge, _transaction_id, plugin_rx, _screen_rx, authority) =
+            published_plugin_without_initial_keybinds(&dirs, &[7]);
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
+        while plugin_rx.try_recv().is_ok() {}
+
+        let required_perms = vec![PermissionType::RunCommands];
+
+        // 1. Verify `zellij_exports::request_permission_with_cache_path` emits
+        //    `AutoGrantPermissionRequestResult` (not `PermissionRequestResult`)
+        //    for a built-in plugin and for an already-cached external plugin.
+        let plugin_location = {
+            let map = bridge.plugin_map.lock().unwrap();
+            let running = map.get_running_plugin(authority, Some(7)).unwrap();
+            let guard = running.lock().unwrap();
+            let env = guard.store.data();
+            super::super::zellij_exports::request_permission_with_cache_path(
+                env,
+                required_perms.clone(),
+                Some(cache_path.clone()),
+            )
+            .unwrap();
+            env.plugin.location.to_string()
+        };
+        match plugin_rx.try_recv().expect("auto-grant instruction") {
+            (PluginInstruction::AutoGrantPermissionRequestResult(pid, cid, perms), _) => {
+                assert_eq!(pid, authority);
+                assert_eq!(cid, Some(7));
+                assert_eq!(perms, required_perms);
+            },
+            (other, _) => panic!(
+                "built-in auto-grant must send AutoGrantPermissionRequestResult, got {other:?}"
+            ),
+        }
+
+        // 2. Live auto-grant updates running env.permissions and dispatches the
+        //    event WITHOUT creating or rewriting PermissionCache on disk.
+        {
+            let map = bridge.plugin_map.lock().unwrap();
+            map.get_running_plugin(authority, Some(7))
+                .unwrap()
+                .lock()
+                .unwrap()
+                .store
+                .data_mut()
+                .set_permissions(HashSet::new());
+        }
+        bridge.permission_result_dispatches.clear();
+        bridge
+            .handle_auto_granted_permission_request_result(
+                authority,
+                Some(7),
+                required_perms.clone(),
+                Some(cache_path.clone()),
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+        assert!(
+            !cache_path.exists(),
+            "live auto-grant must never write PermissionCache to disk"
+        );
+        let live_perms = bridge
+            .plugin_map
+            .lock()
+            .unwrap()
+            .get_running_plugin(authority, Some(7))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .store
+            .data()
+            .permissions
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            live_perms,
+            Some(required_perms.iter().copied().collect::<HashSet<_>>())
+        );
+        assert_eq!(
+            bridge.permission_result_dispatches,
+            vec![(authority, 7, PermissionStatus::Granted)]
+        );
+
+        // 3. Deferred race during reload: user explicitly denies (writing empty
+        //    permissions to cache_path), then a stale racing auto-grant arrives.
+        //    The auto-grant must NOT overwrite the user's Denied cache entry OR
+        //    clobber the user's deferred Denied decision.
+        bridge.cache_plugin_events(authority);
+        bridge.mark_plugin_awaiting_publication(authority);
+        let run_plugin = bridge.run_plugin_of_plugin_id(authority).unwrap();
+        bridge.loading_plugins.insert((authority, run_plugin));
+
+        bridge
+            .handle_permission_request_result(
+                authority,
+                Some(7),
+                required_perms.clone(),
+                PermissionStatus::Denied,
+                Some(cache_path.clone()),
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+        assert!(
+            !PermissionCache::from_path_or_default(Some(cache_path.clone()))
+                .check_permissions(plugin_location.clone(), &required_perms)
+        );
+
+        // Stale auto-grant races in while reload is still pending.
+        bridge
+            .handle_auto_granted_permission_request_result(
+                authority,
+                Some(7),
+                required_perms.clone(),
+                Some(cache_path.clone()),
+                shutdown_tx.clone(),
+            )
+            .unwrap();
+
+        assert!(
+            !PermissionCache::from_path_or_default(Some(cache_path.clone()))
+                .check_permissions(plugin_location.clone(), &required_perms),
+            "a racing auto-grant must never overwrite a fresh user Deny in PermissionCache"
+        );
+
+        bridge.permission_result_dispatches.clear();
+        bridge
+            .apply_cached_events(vec![authority], false, shutdown_tx)
+            .unwrap();
+        assert!(
+            !PermissionCache::from_path_or_default(Some(cache_path))
+                .check_permissions(plugin_location, &required_perms),
+            "replaying deferred results after a racing auto-grant must keep PermissionCache Denied"
+        );
+        assert_eq!(
+            bridge.permission_result_dispatches,
+            vec![(authority, 7, PermissionStatus::Denied)],
+            "a stale racing auto-grant must not supersede an explicit user Deny"
+        );
+    }
+
+    /// Follow-up contract #4 (Adrian's PR #46 note): rejected enqueue in
+    /// `load_plugin`, `reload_plugin_with_id`, and `start_plugin_instance_for_client`
+    /// must stop the loading animation and surface a loading failure rather than
+    /// leaving the spinner running forever (and clear `queued_client_plugin_loads`
+    /// / `loading_plugins`).
+    #[test]
+    fn rejected_load_reload_and_client_load_stop_loading_animation_and_report_failure() {
+        let dirs = tempfile::tempdir().unwrap();
+        let (senders, plugin_rx, screen_rx, bg_rx) = capturing_senders_with_background_jobs();
+        let (mut bridge, transaction_id, ids, authority) =
+            real_activation_bridge_with(&dirs, senders, &[7]);
+        let tracker = bridge.layout_plugin_reservations[&transaction_id]
+            .tracker
+            .clone();
+        bridge
+            .resolve_layout_plugins(transaction_id, LayoutPluginResolution::Activate, ids)
+            .unwrap();
+        assert!(tracker.wait_for_idle(Duration::from_secs(60)));
+        drive_actor_until_apply_cached(&mut bridge, &plugin_rx, authority);
+
+        // Drain setup events.
+        while screen_rx.try_recv().is_ok() {}
+        while bg_rx.try_recv().is_ok() {}
+        while plugin_rx.try_recv().is_ok() {}
+
+        let assert_loading_failure_emitted = |target_id: PluginId, label: &str| {
+            let stopped_animation = bg_rx.try_iter().any(|(job, _)| {
+                matches!(job, BackgroundJob::StopPluginLoadingAnimation(id) if id == target_id)
+            });
+            assert!(
+                stopped_animation,
+                "{label}: rejected enqueue must emit StopPluginLoadingAnimation({target_id})"
+            );
+            let updated_error_stage = screen_rx.try_iter().any(|(instruction, _)| {
+                matches!(
+                    instruction,
+                    ScreenInstruction::UpdatePluginLoadingStage(id, ind)
+                        if id == target_id && ind.is_error()
+                )
+            });
+            assert!(
+                updated_error_stage,
+                "{label}: rejected enqueue must emit UpdatePluginLoadingStage error for {target_id}"
+            );
+        };
+
+        // 1. Rejected `reload_plugin_with_id` stops animation and updates loading stage.
+        bridge
+            .plugin_executor
+            .reject_next_enqueue_for_plugin(authority);
+        bridge.reload_plugin_with_id(authority).unwrap();
+        assert_loading_failure_emitted(authority, "reload_plugin_with_id");
+
+        // 2. Rejected `add_client` / `start_plugin_instance_for_client` stops animation
+        //    and surfaces failure while preserving queued-client dedup / pending cache.
+        bridge
+            .plugin_executor
+            .reject_next_enqueue_for_plugin(authority);
+        bridge.add_client(8).unwrap();
+        assert_loading_failure_emitted(authority, "start_plugin_instance_for_client");
+        assert!(
+            !bridge
+                .plugin_ids_awaiting_publication
+                .contains_key(&authority),
+            "rejected client load must roll back awaiting publication count"
+        );
+
+        // 3. Rejected `load_plugin` stops animation, updates loading stage, and clears state.
+        let next_id = bridge.next_plugin_id;
+        bridge
+            .plugin_executor
+            .reject_next_enqueue_for_plugin(next_id);
+        let run = RunPlugin::from_url("zellij:compact-bar").unwrap();
+        let (loaded_id, _) = bridge
+            .load_plugin(
+                &Some(run),
+                Some(0),
+                Size { rows: 1, cols: 80 },
+                None,
+                false,
+                Some(7),
+            )
+            .unwrap();
+        assert_eq!(loaded_id, next_id);
+        assert_loading_failure_emitted(loaded_id, "load_plugin");
+        assert!(
+            !bridge
+                .plugin_ids_awaiting_publication
+                .contains_key(&loaded_id),
+            "rejected load_plugin must roll back awaiting publication count"
+        );
+        assert!(
+            !bridge
+                .loading_plugins
+                .iter()
+                .any(|(loading_id, _)| *loading_id == loaded_id),
+            "rejected load_plugin must clear loading_plugins"
         );
     }
 

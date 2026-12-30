@@ -306,6 +306,7 @@ pub enum PluginInstruction {
         String, // serialized payload
     ),
     PluginSubscribedToEvents(PluginId, ClientId, HashSet<EventType>),
+    AutoGrantPermissionRequestResult(PluginId, Option<ClientId>, Vec<PermissionType>),
     PermissionRequestResult(
         PluginId,
         Option<ClientId>,
@@ -450,7 +451,8 @@ impl From<&PluginInstruction> for PluginContext {
             PluginInstruction::PluginSubscribedToEvents(..) => {
                 PluginContext::PluginSubscribedToEvents
             },
-            PluginInstruction::PermissionRequestResult(..) => {
+            PluginInstruction::PermissionRequestResult(..)
+            | PluginInstruction::AutoGrantPermissionRequestResult(..) => {
                 PluginContext::PermissionRequestResult
             },
             PluginInstruction::DumpLayout(..) => PluginContext::DumpLayout,
@@ -1705,6 +1707,19 @@ pub(crate) fn plugin_thread_main(params: PluginThreadParams) -> Result<()> {
             },
             PluginInstruction::PluginSubscribedToEvents(plugin_id, client_id, events) => {
                 wasm_bridge.handle_plugin_subscribed_to_events(plugin_id, client_id, events);
+            },
+            PluginInstruction::AutoGrantPermissionRequestResult(
+                plugin_id,
+                client_id,
+                permissions,
+            ) => {
+                wasm_bridge.handle_auto_granted_permission_request_result(
+                    plugin_id,
+                    client_id,
+                    permissions,
+                    None,
+                    shutdown_send.clone(),
+                )?;
             },
             PluginInstruction::PermissionRequestResult(
                 plugin_id,
