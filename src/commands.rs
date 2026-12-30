@@ -422,7 +422,7 @@ enum SessionResolutionError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EnvSessionFallback {
-    AllowUnlistedWhenMany,
+    AllowUnlisted,
     RequireListed,
 }
 
@@ -437,36 +437,27 @@ where
     FExists: FnOnce(&str) -> Result<bool, std::io::ErrorKind>,
     FList: FnOnce() -> Result<Vec<String>, std::io::ErrorKind>,
 {
-    if let Some(requested) = requested_session_name {
+    let allow_unlisted =
+        requested_session_name.is_none() && env_fallback == EnvSessionFallback::AllowUnlisted;
+    if let Some(requested) = requested_session_name.or(env_session_name) {
         if exists_fn(&requested).map_err(SessionResolutionError::Io)? {
             return Ok(requested);
         }
         let active = list_fn().map_err(SessionResolutionError::Io)?;
         return if active.is_empty() {
             Err(SessionResolutionError::NoneActive)
-        } else if active.contains(&requested) {
+        } else if active.contains(&requested) || allow_unlisted {
             Ok(requested)
         } else {
             Err(SessionResolutionError::NotFound { requested, active })
         };
     }
 
-    let env_session_name = match env_session_name {
-        Some(name) if exists_fn(&name).map_err(SessionResolutionError::Io)? => return Ok(name),
-        other => other,
-    };
     let mut active = list_fn().map_err(SessionResolutionError::Io)?;
     match active.len() {
         0 => Err(SessionResolutionError::NoneActive),
         1 => Ok(active.pop().unwrap()),
-        _ => match (env_session_name, env_fallback) {
-            (Some(name), _) if active.contains(&name) => Ok(name),
-            (Some(name), EnvSessionFallback::AllowUnlistedWhenMany) => Ok(name),
-            (Some(requested), EnvSessionFallback::RequireListed) => {
-                Err(SessionResolutionError::NotFound { requested, active })
-            },
-            (None, _) => Err(SessionResolutionError::Ambiguous { active }),
-        },
+        _ => Err(SessionResolutionError::Ambiguous { active }),
     }
 }
 
@@ -487,10 +478,7 @@ fn resolve_session_or_exit(
     requested_session_name: Option<String>,
     ambiguous_message: &str,
 ) -> String {
-    match resolve_cli_session(
-        requested_session_name,
-        EnvSessionFallback::AllowUnlistedWhenMany,
-    ) {
+    match resolve_cli_session(requested_session_name, EnvSessionFallback::AllowUnlisted) {
         Ok(name) => return name,
         Err(SessionResolutionError::NoneActive) => eprintln!("There is no active session!"),
         Err(SessionResolutionError::NotFound { requested, active }) => {
@@ -1433,7 +1421,7 @@ mod session_resolution_tests {
         let resolved = resolve_target_session(
             Some("work".to_string()),
             None,
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             |name| {
                 exists_calls.set(exists_calls.get() + 1);
                 Ok(name == "work")
@@ -1457,7 +1445,7 @@ mod session_resolution_tests {
         let missing = resolve_target_session(
             Some("missing".to_string()),
             None,
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             |_| {
                 exists_calls.set(exists_calls.get() + 1);
                 Ok(false)
@@ -1481,7 +1469,7 @@ mod session_resolution_tests {
         let none_active = resolve_target_session(
             Some("missing".to_string()),
             None,
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             |_| Ok(false),
             || Ok(vec![]),
         );
@@ -1492,7 +1480,7 @@ mod session_resolution_tests {
         let single = resolve_target_session(
             None,
             None,
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             |_| unreachable!("unnamed lookup without env does not call exists"),
             || {
                 list_calls.set(list_calls.get() + 1);
@@ -1507,7 +1495,7 @@ mod session_resolution_tests {
         let ambiguous = resolve_target_session(
             None,
             None,
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             |_| unreachable!("unnamed lookup without env does not call exists"),
             || {
                 list_calls.set(list_calls.get() + 1);
@@ -1526,7 +1514,7 @@ mod session_resolution_tests {
     #[test]
     fn resolve_target_session_probes_env_session_directly_without_listing() {
         for fallback in [
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             EnvSessionFallback::RequireListed,
         ] {
             let exists_calls = Cell::new(0usize);
@@ -1557,13 +1545,13 @@ mod session_resolution_tests {
     #[test]
     fn resolve_target_session_handles_silent_env_session_fallback_for_action_and_doctor() {
         // 1. Env session silent, multiple other sessions live:
-        //    - action/subscribe (AllowUnlistedWhenMany) still connects to env session ("beta")
+        //    - action/subscribe (AllowUnlisted) still connects to env session ("beta")
         let exists_calls = Cell::new(0usize);
         let list_calls = Cell::new(0usize);
         let action_resolved = resolve_target_session(
             None,
             Some("beta".to_string()),
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             |name| {
                 exists_calls.set(exists_calls.get() + 1);
                 assert_eq!(name, "beta");
@@ -1605,34 +1593,59 @@ mod session_resolution_tests {
         assert_eq!(exists_calls.get(), 1);
         assert_eq!(list_calls.get(), 1);
 
-        // 2. Env session silent, exactly one live session exists -> selects that sole live session.
-        for fallback in [
-            EnvSessionFallback::AllowUnlistedWhenMany,
+        // 2. Env session silent, exactly one OTHER live session exists:
+        //    never silently route a command into another unrelated session!
+        //    - action/subscribe (AllowUnlisted) returns own env session ("beta")
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let action_single_other = resolve_target_session(
+            None,
+            Some("beta".to_string()),
+            EnvSessionFallback::AllowUnlisted,
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                assert_eq!(name, "beta");
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string()])
+            },
+        );
+        assert_eq!(action_single_other, Ok("beta".to_string()));
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
+
+        //    - doctor_routes (RequireListed) reports NotFound against the single active session
+        let exists_calls = Cell::new(0usize);
+        let list_calls = Cell::new(0usize);
+        let doctor_single_other = resolve_target_session(
+            None,
+            Some("beta".to_string()),
             EnvSessionFallback::RequireListed,
-        ] {
-            let exists_calls = Cell::new(0usize);
-            let list_calls = Cell::new(0usize);
-            let resolved = resolve_target_session(
-                None,
-                Some("beta".to_string()),
-                fallback,
-                |_| {
-                    exists_calls.set(exists_calls.get() + 1);
-                    Ok(false)
-                },
-                || {
-                    list_calls.set(list_calls.get() + 1);
-                    Ok(vec!["alpha".to_string()])
-                },
-            );
-            assert_eq!(resolved, Ok("alpha".to_string()));
-            assert_eq!(exists_calls.get(), 1);
-            assert_eq!(list_calls.get(), 1);
-        }
+            |name| {
+                exists_calls.set(exists_calls.get() + 1);
+                assert_eq!(name, "beta");
+                Ok(false)
+            },
+            || {
+                list_calls.set(list_calls.get() + 1);
+                Ok(vec!["alpha".to_string()])
+            },
+        );
+        assert_eq!(
+            doctor_single_other,
+            Err(SessionResolutionError::NotFound {
+                requested: "beta".to_string(),
+                active: vec!["alpha".to_string()],
+            })
+        );
+        assert_eq!(exists_calls.get(), 1);
+        assert_eq!(list_calls.get(), 1);
 
         // 3. Env session silent, zero live sessions exist -> NoneActive.
         for fallback in [
-            EnvSessionFallback::AllowUnlistedWhenMany,
+            EnvSessionFallback::AllowUnlisted,
             EnvSessionFallback::RequireListed,
         ] {
             let resolved = resolve_target_session(
