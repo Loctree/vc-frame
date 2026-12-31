@@ -1,8 +1,8 @@
 use crate::os_input_output::ClientOsApi;
 use crate::web_client::control_message::WebServerToWebClientControlMessage;
 use crate::web_client::types::{
-    CLOSE_CODE_KICKED_BY_HOST, CLOSE_CODE_WEB_CLIENTS_FORBIDDEN, ClientChannels, ClientConnectionBus,
-    ConnectionTable,
+    CLOSE_CODE_KICKED_BY_HOST, CLOSE_CODE_WEB_CLIENTS_FORBIDDEN, ClientChannels,
+    ClientConnectionBus, ConnectionTable,
 };
 use axum::extract::ws::{CloseFrame, Message};
 use std::sync::{
