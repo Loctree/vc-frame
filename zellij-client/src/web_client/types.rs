@@ -1,7 +1,7 @@
 use axum::extract::ws::Message;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, atomic::AtomicU16};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -85,13 +85,18 @@ pub struct ConnectionTable {
     pub client_session_token_hash: HashMap<String, String>,
 }
 
+pub const CLOSE_CODE_KICKED_BY_HOST: u16 = 4001;
+pub const CLOSE_CODE_WEB_CLIENTS_FORBIDDEN: u16 = 4002;
+const MAX_PENDING_CONTROL_MESSAGES: usize = 64;
+
 #[derive(Debug, Clone)]
 pub struct ClientChannels {
     pub os_api: Box<dyn ClientOsApi>,
     pub control_channel_tx: Option<UnboundedSender<Message>>,
     pub terminal_channel_tx: Option<UnboundedSender<String>>,
     terminal_channel_cancellation_token: Option<CancellationToken>,
-    pub should_not_reconnect: Arc<AtomicBool>,
+    pending_control_messages: VecDeque<Message>,
+    pub close_code: Arc<AtomicU16>,
 }
 
 impl ClientChannels {
@@ -101,12 +106,28 @@ impl ClientChannels {
             control_channel_tx: None,
             terminal_channel_tx: None,
             terminal_channel_cancellation_token: None,
-            should_not_reconnect: Arc::new(AtomicBool::new(false)),
+            pending_control_messages: VecDeque::new(),
+            close_code: Arc::new(AtomicU16::new(axum::extract::ws::close_code::NORMAL)),
         }
     }
 
     pub fn add_control_tx(&mut self, control_channel_tx: UnboundedSender<Message>) {
+        for message in self.pending_control_messages.drain(..) {
+            let _ = control_channel_tx.send(message);
+        }
         self.control_channel_tx = Some(control_channel_tx);
+    }
+
+    pub fn send_or_buffer_control(&mut self, message: Message) {
+        if let Some(tx) = &self.control_channel_tx {
+            let _ = tx.send(message);
+        } else {
+            // The browser opens control only after the first terminal output.
+            if self.pending_control_messages.len() >= MAX_PENDING_CONTROL_MESSAGES {
+                self.pending_control_messages.pop_front();
+            }
+            self.pending_control_messages.push_back(message);
+        }
     }
 
     pub fn add_terminal_tx(&mut self, terminal_channel_tx: UnboundedSender<String>) {

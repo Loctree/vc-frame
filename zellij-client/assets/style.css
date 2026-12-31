@@ -8,6 +8,7 @@ body {
     height: var(--dynamic-vh, 100vh);
     width: var(--dynamic-vw, 100vw);
     margin: 0;
+    background-color: #000000;
     overflow: hidden;
 }
 
@@ -15,6 +16,7 @@ body {
     height: var(--dynamic-vh, 100vh);
     width: var(--dynamic-vw, 100vw);
     margin: 0;
+    background-color: #000000;
     overflow: hidden;
     overscroll-behavior: contain;
     touch-action: pan-y;

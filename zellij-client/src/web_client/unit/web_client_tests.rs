@@ -3345,6 +3345,401 @@ mod tests {
             "manifest body must be identical regardless of base_url config"
         );
     }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_web_clients_forbidden_drains_stdout_and_closes_with_code_4002() {
+        let _ = delete_db();
+
+        let test_token_name = "test_token_web_clients_forbidden_4002";
+        let (auth_token, _) = create_token(Some(test_token_name.to_string()), false)
+            .expect("Failed to create test token");
+
+        let session_manager = Arc::new(MockSessionManager::new());
+        let client_os_api_factory = Arc::new(MockClientOsApiFactory::new());
+        let factory_for_verification = client_os_api_factory.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let temp_config_path = std::env::temp_dir().join("test_config_forbidden_4002.kdl");
+
+        let server_handle = tokio::spawn(async move {
+            serve_web_client(
+                Config::default(),
+                Options::default(),
+                Some(temp_config_path),
+                listener,
+                None,
+                Some(session_manager),
+                Some(client_os_api_factory),
+                addr.ip(),
+                port,
+            )
+            .await;
+        });
+
+        wait_for_server(port, Duration::from_secs(5))
+            .await
+            .expect("Server failed to start");
+
+        let session_token = login_and_get_session_token(port, &auth_token).await;
+        let web_client_id = create_client_session(port, &session_token).await;
+
+        let terminal_ws_url = format!(
+            "ws://127.0.0.1:{}/ws/terminal?web_client_id={}",
+            port, web_client_id
+        );
+        let (terminal_ws, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_cookie(&terminal_ws_url, &session_token),
+        )
+        .await
+        .expect("Terminal WS timed out")
+        .expect("Failed to connect terminal WS");
+        let (_terminal_sink, mut terminal_stream) = terminal_ws.split();
+
+        let control_ws_url = format!("ws://127.0.0.1:{}/ws/control", port);
+        let (control_ws, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_cookie(&control_ws_url, &session_token),
+        )
+        .await
+        .expect("Control WS timed out")
+        .expect("Failed to connect control WS");
+        let (mut control_sink, mut control_stream) = control_ws.split();
+
+        let _initial_msg = timeout(Duration::from_secs(2), control_stream.next()).await;
+        let resize_msg = WebClientToWebServerControlMessage {
+            web_client_id: web_client_id.clone(),
+            payload: WebClientToWebServerControlMessagePayload::TerminalResize(Size {
+                rows: 30,
+                cols: 100,
+            }),
+        };
+        control_sink
+            .send(Message::Text(serde_json::to_string(&resize_msg).unwrap()))
+            .await
+            .expect("Failed to send resize message");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        {
+            let mock_apis = factory_for_verification.mock_apis.lock().unwrap();
+            let (_, mock_api) = mock_apis.iter().next().expect("Expected mock API");
+            mock_api.queue_server_message(ServerToClientMsg::Exit {
+                exit_reason: zellij_utils::ipc::ExitReason::WebClientsForbidden,
+            });
+        }
+
+        let mut saw_forbidden_stdout = false;
+        let mut terminal_close_code = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(500), terminal_stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if text.contains("Web Clients are not allowed to attach to this session.") {
+                        saw_forbidden_stdout = true;
+                    }
+                },
+                Ok(Some(Ok(Message::Close(frame)))) => {
+                    terminal_close_code = frame.map(|f| f.code);
+                    break;
+                },
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(_))) | Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert!(
+            saw_forbidden_stdout,
+            "Terminal WS must drain the WebClientsForbidden message before sending Close"
+        );
+        assert_eq!(
+            terminal_close_code,
+            Some(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4002)),
+            "Terminal WS must close with code 4002 on WebClientsForbidden so browser does not reconnect-loop"
+        );
+
+        let mut control_close_code = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(500), control_stream.next()).await {
+                Ok(Some(Ok(Message::Close(frame)))) => {
+                    control_close_code = frame.map(|f| f.code);
+                    break;
+                },
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(_))) | Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert_eq!(
+            control_close_code,
+            Some(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4002)),
+            "Control WS must close with code 4002 on WebClientsForbidden"
+        );
+
+        let _ = control_sink.close().await;
+        server_handle.abort();
+        revoke_token(test_token_name).expect("Failed to revoke test token");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_web_clients_forbidden_without_control_ws_drains_stdout_and_closes_4002() {
+        let _ = delete_db();
+
+        let test_token_name = "test_token_web_clients_forbidden_no_control";
+        let (auth_token, _) = create_token(Some(test_token_name.to_string()), false)
+            .expect("Failed to create test token");
+
+        let session_manager = Arc::new(MockSessionManager::new());
+        let client_os_api_factory = Arc::new(MockClientOsApiFactory::new());
+        let factory_for_verification = client_os_api_factory.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let temp_config_path = std::env::temp_dir().join("test_config_forbidden_no_ctrl.kdl");
+
+        let server_handle = tokio::spawn(async move {
+            serve_web_client(
+                Config::default(),
+                Options::default(),
+                Some(temp_config_path),
+                listener,
+                None,
+                Some(session_manager),
+                Some(client_os_api_factory),
+                addr.ip(),
+                port,
+            )
+            .await;
+        });
+
+        wait_for_server(port, Duration::from_secs(5))
+            .await
+            .expect("Server failed to start");
+
+        let session_token = login_and_get_session_token(port, &auth_token).await;
+        let web_client_id = create_client_session(port, &session_token).await;
+
+        let terminal_ws_url = format!(
+            "ws://127.0.0.1:{}/ws/terminal?web_client_id={}",
+            port, web_client_id
+        );
+        let (terminal_ws, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_cookie(&terminal_ws_url, &session_token),
+        )
+        .await
+        .expect("Terminal WS timed out")
+        .expect("Failed to connect terminal WS");
+        let (_terminal_sink, mut terminal_stream) = terminal_ws.split();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let mock_apis = factory_for_verification.mock_apis.lock().unwrap();
+            let (_, mock_api) = mock_apis.iter().next().expect("Expected mock API");
+            mock_api.queue_server_message(ServerToClientMsg::Exit {
+                exit_reason: zellij_utils::ipc::ExitReason::WebClientsForbidden,
+            });
+        }
+
+        let mut saw_forbidden_stdout = false;
+        let mut terminal_close_code = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(500), terminal_stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if text.contains("Web Clients are not allowed to attach to this session.") {
+                        saw_forbidden_stdout = true;
+                    }
+                },
+                Ok(Some(Ok(Message::Close(frame)))) => {
+                    terminal_close_code = frame.map(|f| f.code);
+                    break;
+                },
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(_))) | Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        assert!(
+            saw_forbidden_stdout,
+            "Terminal WS must still receive forbidden message when control WS never attached"
+        );
+        assert_eq!(
+            terminal_close_code,
+            Some(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Library(4002)),
+            "Terminal WS must close with code 4002 even when control WS never attached"
+        );
+
+        server_handle.abort();
+        revoke_token(test_token_name).expect("Failed to revoke test token");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_early_control_messages_buffered_until_control_ws_attaches() {
+        let _ = delete_db();
+
+        let test_token_name = "test_token_early_control_buffer";
+        let (auth_token, _) = create_token(Some(test_token_name.to_string()), false)
+            .expect("Failed to create test token");
+
+        let session_manager = Arc::new(MockSessionManager::new());
+        let client_os_api_factory = Arc::new(MockClientOsApiFactory::new());
+        let factory_for_verification = client_os_api_factory.clone();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let temp_config_path = std::env::temp_dir().join("test_config_early_ctrl_buf.kdl");
+
+        let server_handle = tokio::spawn(async move {
+            serve_web_client(
+                Config::default(),
+                Options::default(),
+                Some(temp_config_path),
+                listener,
+                None,
+                Some(session_manager),
+                Some(client_os_api_factory),
+                addr.ip(),
+                port,
+            )
+            .await;
+        });
+
+        wait_for_server(port, Duration::from_secs(5))
+            .await
+            .expect("Server failed to start");
+
+        let session_token = login_and_get_session_token(port, &auth_token).await;
+        let web_client_id = create_client_session(port, &session_token).await;
+
+        let terminal_ws_url = format!(
+            "ws://127.0.0.1:{}/ws/terminal/early-buf-session?web_client_id={}",
+            port, web_client_id
+        );
+        let (terminal_ws, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_cookie(&terminal_ws_url, &session_token),
+        )
+        .await
+        .expect("Terminal WS timed out")
+        .expect("Failed to connect terminal WS");
+        let (_terminal_sink, mut terminal_stream) = terminal_ws.split();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        {
+            let mock_apis = factory_for_verification.mock_apis.lock().unwrap();
+            let (_, mock_api) = mock_apis.iter().next().expect("Expected mock API");
+            mock_api.queue_server_message(ServerToClientMsg::QueryTerminalSize);
+            mock_api.queue_server_message(ServerToClientMsg::Render {
+                content: "EARLY_RENDER_MARKER".to_string(),
+            });
+        }
+
+        let mut saw_render = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(500), terminal_stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) if text.contains("EARLY_RENDER_MARKER") => {
+                    saw_render = true;
+                    break;
+                },
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_render, "Expected initial Render on terminal WS");
+
+        // Now attach control WS AFTER server_listener already emitted QueryTerminalSize & SwitchedSession
+        let control_ws_url = format!("ws://127.0.0.1:{}/ws/control", port);
+        let (control_ws, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_cookie(&control_ws_url, &session_token),
+        )
+        .await
+        .expect("Control WS timed out")
+        .expect("Failed to connect control WS");
+        let (mut control_sink, mut control_stream) = control_ws.split();
+
+        let _set_config = timeout(Duration::from_secs(2), control_stream.next())
+            .await
+            .expect("Expected SetConfig on control WS");
+
+        let resize_msg = WebClientToWebServerControlMessage {
+            web_client_id: web_client_id.clone(),
+            payload: WebClientToWebServerControlMessagePayload::TerminalResize(Size {
+                rows: 40,
+                cols: 120,
+            }),
+        };
+        control_sink
+            .send(Message::Text(serde_json::to_string(&resize_msg).unwrap()))
+            .await
+            .expect("Failed to send resize message");
+
+        let mut saw_query_terminal_size = false;
+        let mut saw_switched_session = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline
+            && !(saw_query_terminal_size && saw_switched_session)
+        {
+            match timeout(Duration::from_millis(400), control_stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if text.contains("\"QueryTerminalSize\"") {
+                        saw_query_terminal_size = true;
+                    }
+                    if text.contains("\"SwitchedSession\"") && text.contains("early-buf-session") {
+                        saw_switched_session = true;
+                    }
+                },
+                Ok(Some(Ok(_))) => continue,
+                Ok(Some(Err(_))) | Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+
+        assert!(
+            saw_query_terminal_size,
+            "Early QueryTerminalSize emitted before control WS connected must be buffered and flushed"
+        );
+        assert!(
+            saw_switched_session,
+            "Early SwitchedSession emitted before control WS connected must be buffered and flushed"
+        );
+
+        let _ = control_sink.close().await;
+        server_handle.abort();
+        revoke_token(test_token_name).expect("Failed to revoke test token");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[test]
+    fn test_web_client_assets_dark_bg_and_non_reconnecting_4002() {
+        let style_css = include_str!("../../../assets/style.css");
+        let websockets_js = include_str!("../../../assets/websockets.js");
+
+        assert!(
+            style_css.contains("background-color:")
+                && (style_css.contains("#000") || style_css.contains("black")),
+            "style.css must define an explicit dark background-color on html/body/#terminal to prevent white strips in WKWebView"
+        );
+        assert!(
+            websockets_js.contains("4002"),
+            "websockets.js must handle close code 4002 without reconnecting"
+        );
+        assert!(
+            websockets_js.contains("document.documentElement.style.background"),
+            "websockets.js SetConfig must sync document.documentElement background alongside body and #terminal"
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
