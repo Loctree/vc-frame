@@ -17,7 +17,6 @@ use axum::{
     response::IntoResponse,
 };
 use futures::StreamExt;
-use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -169,31 +168,31 @@ async fn handle_ws_control(
                     serde_json::from_str(&msg);
                 match deserialized_msg {
                     Ok(deserialized_msg) => {
-                        if !state
-                            .connection_table
-                            .lock()
-                            .unwrap()
-                            .verify_client_ownership(
-                                &deserialized_msg.web_client_id,
-                                &session_token_hash.0,
-                            )
                         {
-                            log::error!(
-                                "Client attempted to use web_client_id {} that does not belong to their session",
-                                deserialized_msg.web_client_id
-                            );
-                            return;
-                        }
-                        if !set_client_control_channel {
-                            set_client_control_channel = true;
-                            state
-                                .connection_table
-                                .lock()
-                                .unwrap()
-                                .add_client_control_tx(
-                                    &deserialized_msg.web_client_id,
-                                    control_channel_tx.clone(),
+                            // Keep registration atomic with ownership verification and removal.
+                            let mut table = state.connection_table.lock().unwrap();
+                            let id = &deserialized_msg.web_client_id;
+                            if !table.verify_client_ownership(id, &session_token_hash.0) {
+                                if let Some(code) =
+                                    table.recent_permanent_close_code(id, &session_token_hash.0)
+                                {
+                                    let _ =
+                                        control_channel_tx.send(Message::Close(Some(CloseFrame {
+                                            code,
+                                            reason: "Connection closed".into(),
+                                        })));
+                                    return;
+                                }
+                                log::error!(
+                                    "Client attempted to use web_client_id {} that does not belong to their session",
+                                    id
                                 );
+                                return;
+                            }
+                            if !set_client_control_channel {
+                                table.add_client_control_tx(id, control_channel_tx.clone());
+                                set_client_control_channel = true;
+                            }
                         }
                         send_message_to_server(deserialized_msg);
                     },
@@ -252,11 +251,27 @@ async fn handle_ws_terminal(
     let (client_terminal_channel_tx, mut client_terminal_channel_rx) = socket.split();
     let (stdout_channel_tx, stdout_channel_rx) = tokio::sync::mpsc::unbounded_channel();
     let (terminal_frame_tx, terminal_frame_rx) = tokio::sync::mpsc::unbounded_channel();
-    state
-        .connection_table
-        .lock()
-        .unwrap()
-        .add_client_terminal_tx(&web_client_id, stdout_channel_tx);
+    // Register cancellation before the listener can reject and remove this client.
+    let cancellation_token = CancellationToken::new();
+    let close_code = {
+        let mut table = state.connection_table.lock().unwrap();
+        let Some(close_code) = table.get_close_code(&web_client_id) else {
+            return;
+        };
+        table.add_client_terminal_tx(&web_client_id, stdout_channel_tx);
+        table.add_client_terminal_channel_cancellation_token(
+            &web_client_id,
+            cancellation_token.clone(),
+        );
+        close_code
+    };
+    render_to_client(
+        stdout_channel_rx,
+        terminal_frame_rx,
+        client_terminal_channel_tx,
+        cancellation_token,
+        close_code,
+    );
 
     let (attachment_complete_tx, attachment_complete_rx) = tokio::sync::oneshot::channel();
 
@@ -273,29 +288,6 @@ async fn handle_ws_terminal(
         session_manager: state.session_manager.clone(),
         attachment_complete_tx: Some(attachment_complete_tx),
     });
-
-    let terminal_channel_cancellation_token = CancellationToken::new();
-    let should_not_reconnect = state
-        .connection_table
-        .lock()
-        .unwrap()
-        .get_should_not_reconnect_flag(&web_client_id)
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-    render_to_client(
-        stdout_channel_rx,
-        terminal_frame_rx,
-        client_terminal_channel_tx,
-        terminal_channel_cancellation_token.clone(),
-        should_not_reconnect,
-    );
-    state
-        .connection_table
-        .lock()
-        .unwrap()
-        .add_client_terminal_channel_cancellation_token(
-            &web_client_id,
-            terminal_channel_cancellation_token,
-        );
 
     let explicitly_disable_kitty_keyboard_protocol = state
         .config

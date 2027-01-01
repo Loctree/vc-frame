@@ -5,8 +5,9 @@ use crate::web_client::types::BRACKETED_PASTE_END;
 use crate::web_client::types::BRACKETED_PASTE_START;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU16, Ordering},
 };
+use std::time::Duration;
 
 use zellij_utils::{
     input::{actions::Action, cast_termwiz_key, mouse::MouseEvent},
@@ -163,30 +164,30 @@ pub fn render_to_client(
     mut frame_channel_rx: UnboundedReceiver<Message>,
     mut client_channel_tx: SplitSink<WebSocket, Message>,
     cancellation_token: CancellationToken,
-    should_not_reconnect: Arc<AtomicBool>,
+    close_code: Arc<AtomicU16>,
 ) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
                 _ = cancellation_token.cancelled() => {
-                    let code = if should_not_reconnect.load(Ordering::Relaxed) {
-                        4001u16
-                    } else {
-                        axum::extract::ws::close_code::NORMAL
-                    };
-                    let close_frame = CloseFrame {
-                        code,
-                        reason: "Connection closed".into(),
-                    };
-                    let close_message = Message::Close(Some(close_frame));
-                    if client_channel_tx
-                        .send(close_message)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
+                    // Cancellation can win the biased select over the final refusal text.
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        while let Ok(rendered_bytes) = stdout_channel_rx.try_recv() {
+                            if client_channel_tx
+                                .send(Message::Text(rendered_bytes.into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let close_frame = CloseFrame {
+                            code: close_code.load(Ordering::Acquire),
+                            reason: "Connection closed".into(),
+                        };
+                        let _ = client_channel_tx.send(Message::Close(Some(close_frame))).await;
+                    }).await;
                     break;
                 }
                 result = stdout_channel_rx.recv() => {

@@ -1,8 +1,14 @@
 use crate::os_input_output::ClientOsApi;
 use crate::web_client::control_message::WebServerToWebClientControlMessage;
-use crate::web_client::types::{ClientChannels, ClientConnectionBus, ConnectionTable};
+use crate::web_client::types::{
+    CLOSE_CODE_KICKED_BY_HOST, CLOSE_CODE_WEB_CLIENTS_FORBIDDEN, ClientChannels,
+    ClientConnectionBus, ConnectionTable, MAX_RECENT_PERMANENT_CLOSES,
+};
 use axum::extract::ws::{CloseFrame, Message};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU16, Ordering},
+};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -85,17 +91,44 @@ impl ConnectionTable {
     }
 
     pub fn remove_client(&mut self, client_id: &str) {
-        if let Some(mut client_channels) = self.client_id_to_channels.remove(client_id) {
+        let client_channels = self.client_id_to_channels.remove(client_id);
+        let token_hash = self.client_session_token_hash.remove(client_id);
+        self.client_read_only_status.remove(client_id);
+        if let Some(mut client_channels) = client_channels {
+            let code = client_channels.close_code.load(Ordering::Acquire);
+            if matches!(
+                code,
+                CLOSE_CODE_KICKED_BY_HOST | CLOSE_CODE_WEB_CLIENTS_FORBIDDEN
+            ) && let Some(token_hash) = token_hash
+            {
+                self.recent_permanent_closes
+                    .retain(|(id, _, _)| id != client_id);
+                while self.recent_permanent_closes.len() >= MAX_RECENT_PERMANENT_CLOSES {
+                    self.recent_permanent_closes.pop_front();
+                }
+                self.recent_permanent_closes
+                    .push_back((client_id.to_owned(), token_hash, code));
+            }
             client_channels.cleanup();
         }
-        self.client_read_only_status.remove(client_id);
-        self.client_session_token_hash.remove(client_id);
     }
 
-    pub fn get_should_not_reconnect_flag(&self, client_id: &str) -> Option<Arc<AtomicBool>> {
+    pub fn recent_permanent_close_code(
+        &self,
+        client_id: &str,
+        session_token_hash: &str,
+    ) -> Option<u16> {
+        self.recent_permanent_closes
+            .iter()
+            .rev()
+            .find(|(id, hash, _)| id == client_id && hash == session_token_hash)
+            .map(|(_, _, code)| *code)
+    }
+
+    pub fn get_close_code(&self, client_id: &str) -> Option<Arc<AtomicU16>> {
         self.client_id_to_channels
             .get(client_id)
-            .map(|c| c.should_not_reconnect.clone())
+            .map(|c| c.close_code.clone())
     }
 }
 
@@ -118,78 +151,58 @@ impl ClientConnectionBus {
 
     pub fn send_control(&mut self, message: WebServerToWebClientControlMessage) {
         let message = Message::Text(serde_json::to_string(&message).unwrap().into());
-        match self.control_channel_tx.as_ref() {
-            Some(control_channel_tx) => {
-                let _ = control_channel_tx.send(message);
-            },
-            None => {
-                self.get_control_channel_tx();
-                if let Some(control_channel_tx) = self.control_channel_tx.as_ref() {
-                    let _ = control_channel_tx.send(message);
-                } else {
-                    log::error!("Failed to send control message to client");
-                }
-            },
+        if let Some(tx) = &self.control_channel_tx {
+            let _ = tx.send(message);
+            return;
+        }
+
+        let mut table = self.connection_table.lock().unwrap();
+        if let Some(client) = table.client_id_to_channels.get_mut(&self.web_client_id) {
+            client.send_or_buffer_control(message);
+            self.control_channel_tx = client.control_channel_tx.clone();
+        } else {
+            log::error!("Failed to send control message to client");
         }
     }
+
     pub fn close_connection(&mut self) {
-        let should_not_reconnect = self
-            .connection_table
-            .lock()
-            .unwrap()
-            .get_should_not_reconnect_flag(&self.web_client_id)
-            .map(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-            .unwrap_or(false);
-        let code = if should_not_reconnect {
-            4001u16
-        } else {
-            axum::extract::ws::close_code::NORMAL
-        };
-        let close_frame = CloseFrame {
-            code,
-            reason: "Connection closed".into(),
-        };
-        let close_message = Message::Close(Some(close_frame));
-        match self.control_channel_tx.as_ref() {
-            Some(control_channel_tx) => {
-                let _ = control_channel_tx.send(close_message);
-            },
-            None => {
-                self.get_control_channel_tx();
-                if let Some(control_channel_tx) = self.control_channel_tx.as_ref() {
-                    let _ = control_channel_tx.send(close_message);
-                } else {
-                    log::error!("Failed to send close message to client");
-                }
-            },
+        let mut table = self.connection_table.lock().unwrap();
+        let code = table
+            .get_close_code(&self.web_client_id)
+            .map_or(axum::extract::ws::close_code::NORMAL, |code| {
+                code.load(Ordering::Acquire)
+            });
+        if let Some(tx) = self
+            .control_channel_tx
+            .clone()
+            .or_else(|| table.get_client_control_tx(&self.web_client_id))
+        {
+            let _ = tx.send(Message::Close(Some(CloseFrame {
+                code,
+                reason: "Connection closed".into(),
+            })));
         }
-        self.connection_table
-            .lock()
-            .unwrap()
-            .remove_client(&self.web_client_id);
+        table.remove_client(&self.web_client_id);
     }
 
     pub fn close_connection_kicked(&mut self) {
-        if let Some(flag) = self
-            .connection_table
-            .lock()
-            .unwrap()
-            .get_should_not_reconnect_flag(&self.web_client_id)
-        {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.close_connection();
+        self.close_with_code(CLOSE_CODE_KICKED_BY_HOST);
     }
 
-    fn get_control_channel_tx(&mut self) {
-        if let Some(control_channel_tx) = self
+    pub fn close_connection_forbidden(&mut self) {
+        self.close_with_code(CLOSE_CODE_WEB_CLIENTS_FORBIDDEN);
+    }
+
+    fn close_with_code(&mut self, code: u16) {
+        if let Some(close_code) = self
             .connection_table
             .lock()
             .unwrap()
-            .get_client_control_tx(&self.web_client_id)
+            .get_close_code(&self.web_client_id)
         {
-            self.control_channel_tx = Some(control_channel_tx);
+            close_code.store(code, Ordering::Release);
         }
+        self.close_connection();
     }
 
     fn get_stdout_channel_tx(&mut self) {

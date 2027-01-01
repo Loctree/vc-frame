@@ -1,7 +1,7 @@
 use axum::extract::ws::Message;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, atomic::AtomicU16};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -83,6 +83,25 @@ pub struct ConnectionTable {
     pub client_id_to_channels: HashMap<String, ClientChannels>,
     pub client_read_only_status: HashMap<String, bool>,
     pub client_session_token_hash: HashMap<String, String>,
+    pub recent_permanent_closes: VecDeque<(String, String, u16)>,
+}
+
+pub const CLOSE_CODE_KICKED_BY_HOST: u16 = 4001;
+pub const CLOSE_CODE_WEB_CLIENTS_FORBIDDEN: u16 = 4002;
+const MAX_PENDING_CONTROL_MESSAGES: usize = 64;
+pub const MAX_RECENT_PERMANENT_CLOSES: usize = 64;
+
+fn state_control_type(message: &Message) -> Option<&'static str> {
+    let Message::Text(text) = message else {
+        return None;
+    };
+    let value = serde_json::from_str::<serde_json::Value>(text.as_str()).ok()?;
+    match value.get("type")?.as_str()? {
+        "SetConfig" => Some("SetConfig"),
+        "SwitchedSession" => Some("SwitchedSession"),
+        "QueryTerminalSize" => Some("QueryTerminalSize"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +110,8 @@ pub struct ClientChannels {
     pub control_channel_tx: Option<UnboundedSender<Message>>,
     pub terminal_channel_tx: Option<UnboundedSender<String>>,
     terminal_channel_cancellation_token: Option<CancellationToken>,
-    pub should_not_reconnect: Arc<AtomicBool>,
+    pending_control_messages: VecDeque<Message>,
+    pub close_code: Arc<AtomicU16>,
 }
 
 impl ClientChannels {
@@ -101,12 +121,46 @@ impl ClientChannels {
             control_channel_tx: None,
             terminal_channel_tx: None,
             terminal_channel_cancellation_token: None,
-            should_not_reconnect: Arc::new(AtomicBool::new(false)),
+            pending_control_messages: VecDeque::new(),
+            close_code: Arc::new(AtomicU16::new(axum::extract::ws::close_code::NORMAL)),
         }
     }
 
     pub fn add_control_tx(&mut self, control_channel_tx: UnboundedSender<Message>) {
+        for message in self.pending_control_messages.drain(..) {
+            let _ = control_channel_tx.send(message);
+        }
         self.control_channel_tx = Some(control_channel_tx);
+    }
+
+    pub fn send_or_buffer_control(&mut self, message: Message) {
+        if let Some(tx) = &self.control_channel_tx {
+            let _ = tx.send(message);
+        } else {
+            // The browser opens control only after the first terminal output.
+            if let Some(kind) = state_control_type(&message) {
+                self.pending_control_messages
+                    .retain(|queued| state_control_type(queued) != Some(kind));
+            }
+            if self.pending_control_messages.len() >= MAX_PENDING_CONTROL_MESSAGES {
+                if let Some(idx) = self
+                    .pending_control_messages
+                    .iter()
+                    .position(|queued| state_control_type(queued).is_none())
+                {
+                    self.pending_control_messages.remove(idx);
+                    log::warn!(
+                        "Pending control buffer full ({MAX_PENDING_CONTROL_MESSAGES}); dropping oldest non-state buffered control message"
+                    );
+                } else {
+                    self.pending_control_messages.pop_front();
+                    log::warn!(
+                        "Pending control buffer full ({MAX_PENDING_CONTROL_MESSAGES}); dropping oldest buffered control message"
+                    );
+                }
+            }
+            self.pending_control_messages.push_back(message);
+        }
     }
 
     pub fn add_terminal_tx(&mut self, terminal_channel_tx: UnboundedSender<String>) {

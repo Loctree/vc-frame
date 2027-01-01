@@ -98,6 +98,18 @@ export function initWebSockets(
     let ownWebClientId = "";
     let wsTerminal;
     let wsControl;
+    let permanentClose = false;
+    const markPermanentlyClosed = () => {
+        permanentClose = true;
+        if (wsTerminal && (wsTerminal.readyState === WebSocket.OPEN ||
+                           wsTerminal.readyState === WebSocket.CONNECTING)) {
+            wsTerminal.close(1000);
+        }
+        if (wsControl && (wsControl.readyState === WebSocket.OPEN ||
+                          wsControl.readyState === WebSocket.CONNECTING)) {
+            wsControl.close(1000);
+        }
+    };
     const userConfig = { blink: false, style: false };
 
     const wsBaseUrl = getWebSocketBaseUrl();
@@ -120,11 +132,15 @@ export function initWebSockets(
     };
 
     wsTerminal.onmessage = function (event) {
-        if (ownWebClientId == "") {
+        if (permanentClose) return;
+        if (ownWebClientId == "" && wsTerminal.readyState === WebSocket.OPEN) {
             ownWebClientId = webClientId;
             const wsControlUrl = `${wsBaseUrl}/ws/control`;
             wsControl = new WebSocket(wsControlUrl);
-            startWsControl(wsControl, term, fitAddon, ownWebClientId, userConfig);
+            startWsControl(
+                wsControl, term, fitAddon, ownWebClientId, userConfig,
+                () => permanentClose, markPermanentlyClosed
+            );
         }
 
         let data = event.data;
@@ -174,11 +190,14 @@ export function initWebSockets(
     };
 
     wsTerminal.onclose = function (event) {
-        if (event.code === 4001) {
-            handleDisconnected();
-        } else {
-            handleReconnection();
+        if (permanentClose) return;
+        if (event.code === 4001 || event.code === 4002) {
+            markPermanentlyClosed();
+            // Leave the server's refusal visible in xterm on 4002.
+            if (event.code === 4001) handleDisconnected();
+            return;
         }
+        handleReconnection();
     };
 
     // Update sendAnsiKey to use the actual WebSocket
@@ -220,14 +239,22 @@ export function initWebSockets(
  * @param {FitAddon} fitAddon - Terminal fit addon
  * @param {string} ownWebClientId - Own web client ID
  */
-function startWsControl(wsControl, term, fitAddon, ownWebClientId, userConfig) {
-    wsControl.onopen = function (event) {
+function startWsControl(
+    wsControl, term, fitAddon, ownWebClientId, userConfig,
+    isPermanentlyClosed, markPermanentlyClosed
+) {
+    wsControl.onopen = function () {
+        if (isPermanentlyClosed()) {
+            wsControl.close(1000);
+            return;
+        }
         const fitDimensions = fitAddon.proposeDimensions();
         const { rows, cols } = fitDimensions;
         sendSizeUpdate(wsControl, ownWebClientId, term, rows, cols);
     };
 
     wsControl.onmessage = function (event) {
+        if (isPermanentlyClosed()) return;
         const msg = JSON.parse(event.data);
         if (msg.type === "SetConfig") {
             const {
@@ -254,11 +281,12 @@ function startWsControl(wsControl, term, fitAddon, ownWebClientId, userConfig) {
             if (cursor_inactive_style !== "undefined") {
                 term.options.cursorInactiveStyle = cursor_inactive_style;
             }
-            const body = document.querySelector("body");
-            body.style.background = theme.background || "black";
-
+            const bg = (theme && theme.background) || "#000000";
+            const body = document.body;
             const terminal = document.getElementById("terminal");
-            terminal.style.background = theme.background;
+            document.documentElement.style.background = bg;
+            if (body) body.style.background = bg;
+            if (terminal) terminal.style.background = bg;
 
             const fitDimensions = fitAddon.proposeDimensions();
             if (fitDimensions === undefined) {
@@ -306,11 +334,17 @@ function startWsControl(wsControl, term, fitAddon, ownWebClientId, userConfig) {
     };
 
     wsControl.onclose = function (event) {
-        if (event.code === 4001) {
-            handleDisconnected();
-        } else {
-            handleReconnection();
+        if (isPermanentlyClosed()) return;
+        if (event.code === 4002) {
+            markPermanentlyClosed();
+            return;
         }
+        if (event.code === 4001) {
+            markPermanentlyClosed();
+            handleDisconnected();
+            return;
+        }
+        handleReconnection();
     };
 }
 
