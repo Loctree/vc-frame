@@ -168,31 +168,31 @@ async fn handle_ws_control(
                     serde_json::from_str(&msg);
                 match deserialized_msg {
                     Ok(deserialized_msg) => {
-                        if !state
-                            .connection_table
-                            .lock()
-                            .unwrap()
-                            .verify_client_ownership(
-                                &deserialized_msg.web_client_id,
-                                &session_token_hash.0,
-                            )
                         {
-                            log::error!(
-                                "Client attempted to use web_client_id {} that does not belong to their session",
-                                deserialized_msg.web_client_id
-                            );
-                            return;
-                        }
-                        if !set_client_control_channel {
-                            set_client_control_channel = true;
-                            state
-                                .connection_table
-                                .lock()
-                                .unwrap()
-                                .add_client_control_tx(
-                                    &deserialized_msg.web_client_id,
-                                    control_channel_tx.clone(),
+                            // Keep registration atomic with ownership verification and removal.
+                            let mut table = state.connection_table.lock().unwrap();
+                            let id = &deserialized_msg.web_client_id;
+                            if !table.verify_client_ownership(id, &session_token_hash.0) {
+                                if let Some(code) =
+                                    table.recent_permanent_close_code(id, &session_token_hash.0)
+                                {
+                                    let _ =
+                                        control_channel_tx.send(Message::Close(Some(CloseFrame {
+                                            code,
+                                            reason: "Connection closed".into(),
+                                        })));
+                                    return;
+                                }
+                                log::error!(
+                                    "Client attempted to use web_client_id {} that does not belong to their session",
+                                    id
                                 );
+                                return;
+                            }
+                            if !set_client_control_channel {
+                                table.add_client_control_tx(id, control_channel_tx.clone());
+                                set_client_control_channel = true;
+                            }
                         }
                         send_message_to_server(deserialized_msg);
                     },

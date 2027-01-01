@@ -2,7 +2,7 @@ use crate::os_input_output::ClientOsApi;
 use crate::web_client::control_message::WebServerToWebClientControlMessage;
 use crate::web_client::types::{
     CLOSE_CODE_KICKED_BY_HOST, CLOSE_CODE_WEB_CLIENTS_FORBIDDEN, ClientChannels,
-    ClientConnectionBus, ConnectionTable,
+    ClientConnectionBus, ConnectionTable, MAX_RECENT_PERMANENT_CLOSES,
 };
 use axum::extract::ws::{CloseFrame, Message};
 use std::sync::{
@@ -91,11 +91,38 @@ impl ConnectionTable {
     }
 
     pub fn remove_client(&mut self, client_id: &str) {
-        if let Some(mut client_channels) = self.client_id_to_channels.remove(client_id) {
+        let client_channels = self.client_id_to_channels.remove(client_id);
+        let token_hash = self.client_session_token_hash.remove(client_id);
+        self.client_read_only_status.remove(client_id);
+        if let Some(mut client_channels) = client_channels {
+            let code = client_channels.close_code.load(Ordering::Acquire);
+            if matches!(
+                code,
+                CLOSE_CODE_KICKED_BY_HOST | CLOSE_CODE_WEB_CLIENTS_FORBIDDEN
+            ) && let Some(token_hash) = token_hash
+            {
+                self.recent_permanent_closes
+                    .retain(|(id, _, _)| id != client_id);
+                while self.recent_permanent_closes.len() >= MAX_RECENT_PERMANENT_CLOSES {
+                    self.recent_permanent_closes.pop_front();
+                }
+                self.recent_permanent_closes
+                    .push_back((client_id.to_owned(), token_hash, code));
+            }
             client_channels.cleanup();
         }
-        self.client_read_only_status.remove(client_id);
-        self.client_session_token_hash.remove(client_id);
+    }
+
+    pub fn recent_permanent_close_code(
+        &self,
+        client_id: &str,
+        session_token_hash: &str,
+    ) -> Option<u16> {
+        self.recent_permanent_closes
+            .iter()
+            .rev()
+            .find(|(id, hash, _)| id == client_id && hash == session_token_hash)
+            .map(|(_, _, code)| *code)
     }
 
     pub fn get_close_code(&self, client_id: &str) -> Option<Arc<AtomicU16>> {
@@ -143,7 +170,7 @@ impl ClientConnectionBus {
         let code = table
             .get_close_code(&self.web_client_id)
             .map_or(axum::extract::ws::close_code::NORMAL, |code| {
-                code.load(Ordering::Relaxed)
+                code.load(Ordering::Acquire)
             });
         if let Some(tx) = self
             .control_channel_tx

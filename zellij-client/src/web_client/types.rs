@@ -83,11 +83,26 @@ pub struct ConnectionTable {
     pub client_id_to_channels: HashMap<String, ClientChannels>,
     pub client_read_only_status: HashMap<String, bool>,
     pub client_session_token_hash: HashMap<String, String>,
+    pub recent_permanent_closes: VecDeque<(String, String, u16)>,
 }
 
 pub const CLOSE_CODE_KICKED_BY_HOST: u16 = 4001;
 pub const CLOSE_CODE_WEB_CLIENTS_FORBIDDEN: u16 = 4002;
 const MAX_PENDING_CONTROL_MESSAGES: usize = 64;
+pub const MAX_RECENT_PERMANENT_CLOSES: usize = 64;
+
+fn state_control_type(message: &Message) -> Option<&'static str> {
+    let Message::Text(text) = message else {
+        return None;
+    };
+    let value = serde_json::from_str::<serde_json::Value>(text.as_str()).ok()?;
+    match value.get("type")?.as_str()? {
+        "SetConfig" => Some("SetConfig"),
+        "SwitchedSession" => Some("SwitchedSession"),
+        "QueryTerminalSize" => Some("QueryTerminalSize"),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ClientChannels {
@@ -123,8 +138,26 @@ impl ClientChannels {
             let _ = tx.send(message);
         } else {
             // The browser opens control only after the first terminal output.
+            if let Some(kind) = state_control_type(&message) {
+                self.pending_control_messages
+                    .retain(|queued| state_control_type(queued) != Some(kind));
+            }
             if self.pending_control_messages.len() >= MAX_PENDING_CONTROL_MESSAGES {
-                self.pending_control_messages.pop_front();
+                if let Some(idx) = self
+                    .pending_control_messages
+                    .iter()
+                    .position(|queued| state_control_type(queued).is_none())
+                {
+                    self.pending_control_messages.remove(idx);
+                    log::warn!(
+                        "Pending control buffer full ({MAX_PENDING_CONTROL_MESSAGES}); dropping oldest non-state buffered control message"
+                    );
+                } else {
+                    self.pending_control_messages.pop_front();
+                    log::warn!(
+                        "Pending control buffer full ({MAX_PENDING_CONTROL_MESSAGES}); dropping oldest buffered control message"
+                    );
+                }
             }
             self.pending_control_messages.push_back(message);
         }

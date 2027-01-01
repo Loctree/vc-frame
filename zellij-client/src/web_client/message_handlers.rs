@@ -7,6 +7,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU16, Ordering},
 };
+use std::time::Duration;
 
 use zellij_utils::{
     input::{actions::Action, cast_termwiz_key, mouse::MouseEvent},
@@ -171,21 +172,22 @@ pub fn render_to_client(
                 biased;
                 _ = cancellation_token.cancelled() => {
                     // Cancellation can win the biased select over the final refusal text.
-                    while let Ok(rendered_bytes) = stdout_channel_rx.try_recv() {
-                        if client_channel_tx
-                            .send(Message::Text(rendered_bytes.into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        while let Ok(rendered_bytes) = stdout_channel_rx.try_recv() {
+                            if client_channel_tx
+                                .send(Message::Text(rendered_bytes.into()))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                    let code = close_code.load(Ordering::Relaxed);
-                    let close_frame = CloseFrame {
-                        code,
-                        reason: "Connection closed".into(),
-                    };
-                    let _ = client_channel_tx.send(Message::Close(Some(close_frame))).await;
+                        let close_frame = CloseFrame {
+                            code: close_code.load(Ordering::Acquire),
+                            reason: "Connection closed".into(),
+                        };
+                        let _ = client_channel_tx.send(Message::Close(Some(close_frame))).await;
+                    }).await;
                     break;
                 }
                 result = stdout_channel_rx.recv() => {

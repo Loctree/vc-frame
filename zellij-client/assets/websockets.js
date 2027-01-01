@@ -99,6 +99,17 @@ export function initWebSockets(
     let wsTerminal;
     let wsControl;
     let permanentClose = false;
+    const markPermanentlyClosed = () => {
+        permanentClose = true;
+        if (wsTerminal && (wsTerminal.readyState === WebSocket.OPEN ||
+                           wsTerminal.readyState === WebSocket.CONNECTING)) {
+            wsTerminal.close(1000);
+        }
+        if (wsControl && (wsControl.readyState === WebSocket.OPEN ||
+                          wsControl.readyState === WebSocket.CONNECTING)) {
+            wsControl.close(1000);
+        }
+    };
     const userConfig = { blink: false, style: false };
 
     const wsBaseUrl = getWebSocketBaseUrl();
@@ -122,11 +133,14 @@ export function initWebSockets(
 
     wsTerminal.onmessage = function (event) {
         if (permanentClose) return;
-        if (ownWebClientId == "") {
+        if (ownWebClientId == "" && wsTerminal.readyState === WebSocket.OPEN) {
             ownWebClientId = webClientId;
             const wsControlUrl = `${wsBaseUrl}/ws/control`;
             wsControl = new WebSocket(wsControlUrl);
-            startWsControl(wsControl, term, fitAddon, ownWebClientId, userConfig, () => permanentClose);
+            startWsControl(
+                wsControl, term, fitAddon, ownWebClientId, userConfig,
+                () => permanentClose, markPermanentlyClosed
+            );
         }
 
         let data = event.data;
@@ -176,12 +190,9 @@ export function initWebSockets(
     };
 
     wsTerminal.onclose = function (event) {
+        if (permanentClose) return;
         if (event.code === 4001 || event.code === 4002) {
-            permanentClose = true;
-            if (wsControl && (wsControl.readyState === WebSocket.OPEN ||
-                              wsControl.readyState === WebSocket.CONNECTING)) {
-                wsControl.close(1000);
-            }
+            markPermanentlyClosed();
             // Leave the server's refusal visible in xterm on 4002.
             if (event.code === 4001) handleDisconnected();
             return;
@@ -228,7 +239,10 @@ export function initWebSockets(
  * @param {FitAddon} fitAddon - Terminal fit addon
  * @param {string} ownWebClientId - Own web client ID
  */
-function startWsControl(wsControl, term, fitAddon, ownWebClientId, userConfig, isPermanentlyClosed) {
+function startWsControl(
+    wsControl, term, fitAddon, ownWebClientId, userConfig,
+    isPermanentlyClosed, markPermanentlyClosed
+) {
     wsControl.onopen = function () {
         if (isPermanentlyClosed()) {
             wsControl.close(1000);
@@ -320,12 +334,17 @@ function startWsControl(wsControl, term, fitAddon, ownWebClientId, userConfig, i
     };
 
     wsControl.onclose = function (event) {
-        if (isPermanentlyClosed() || event.code === 4002) return;
-        if (event.code === 4001) {
-            handleDisconnected();
-        } else {
-            handleReconnection();
+        if (isPermanentlyClosed()) return;
+        if (event.code === 4002) {
+            markPermanentlyClosed();
+            return;
         }
+        if (event.code === 4001) {
+            markPermanentlyClosed();
+            handleDisconnected();
+            return;
+        }
+        handleReconnection();
     };
 }
 
